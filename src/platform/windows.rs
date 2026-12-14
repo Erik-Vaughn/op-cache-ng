@@ -4,6 +4,7 @@
 
 pub mod fs;
 pub mod ipc;
+pub mod process;
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;

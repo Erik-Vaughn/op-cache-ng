@@ -5,6 +5,7 @@ pub mod fs;
 pub mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod process;
 
 #[cfg(target_os = "linux")]
 use linux as os;
