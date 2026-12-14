@@ -1,8 +1,9 @@
 //! What the Windows parts of the platform module share: text for Windows
-//! calls, the current user's known folders, the user a process runs as, and
-//! security descriptors.
+//! calls, the current user's known folders, the user a process runs as and
+//! whether it's elevated, and security descriptors.
 
 pub mod fs;
+pub mod ipc;
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
@@ -16,11 +17,13 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows_sys::core::{GUID, PWSTR};
 
@@ -48,6 +51,46 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
+/// The user a process runs as, and whether it runs elevated. Client and
+/// daemon trust each other only when both match.
+#[derive(Debug)]
+struct Identity {
+    sid: String,
+    elevated: bool,
+}
+
+/// The identity of the current process.
+fn current_identity() -> io::Result<Identity> {
+    identity_of(current_process())
+}
+
+/// The identity of the process with the id `pid`.
+fn process_identity(pid: u32) -> io::Result<Identity> {
+    let process = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
+    identity_of(process.as_handle())
+}
+
+/// Open the process with the id `pid` with the given access rights.
+fn open_process(access: u32, pid: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: OpenProcess takes only plain values.
+    let process = unsafe { OpenProcess(access, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcess succeeded, so `process` is a new handle that nothing
+    // else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(process) })
+}
+
+/// The identity of a process opened with limited query access.
+fn identity_of(process: BorrowedHandle<'_>) -> io::Result<Identity> {
+    let token = process_token(process)?;
+    Ok(Identity {
+        sid: token_user_sid(token.as_handle())?,
+        elevated: token_elevated(token.as_handle())?,
+    })
+}
+
 /// The SID of the user the current process runs as.
 fn current_user_sid() -> io::Result<String> {
     token_user_sid(process_token(current_process())?.as_handle())
@@ -70,6 +113,24 @@ fn process_token(process: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
     // SAFETY: OpenProcessToken succeeded, so `token` is a new handle that
     // nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// Whether an access token opened with query access is elevated.
+fn token_elevated(token: BorrowedHandle<'_>) -> io::Result<bool> {
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0;
+    // SAFETY: the token is open while it's borrowed, `elevation` is writable,
+    // and its size is passed.
+    check(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            ptr::from_mut(&mut elevation).cast::<c_void>(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    })?;
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// The SID of the user in an access token opened with query access.

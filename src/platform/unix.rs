@@ -2,6 +2,7 @@
 //! differs between systems comes from `os`, the module for the system in use.
 
 pub mod fs;
+pub mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
 

@@ -1,22 +1,23 @@
 //! The parts of op-cache that depend on the operating system. The rest of the
-//! code reaches them through `fs`, which is the same on every system.
+//! code reaches them through `fs` and `ipc`, which are the same on every
+//! system.
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-// Nothing outside the tests uses `fs` until the daemon does.
+// Nothing outside the tests uses `fs` or `ipc` until the daemon does.
 #[cfg(target_os = "linux")]
 mod unix;
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use unix::fs;
+pub use unix::{fs, ipc};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use windows::fs;
+pub use windows::{fs, ipc};
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("op-cache supports only Linux and Windows");
@@ -58,13 +59,62 @@ impl fmt::Display for DirError {
 
 impl std::error::Error for DirError {}
 
+/// Why a path can't be the daemon's socket or pipe.
+#[derive(Debug)]
+pub struct EndpointError {
+    path: PathBuf,
+    reason: String,
+}
+
+impl fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "can't use {} for the daemon's connections because {}",
+            self.path.display(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for EndpointError {}
+
+/// Why the process at the other end of a connection isn't trusted with
+/// secrets. Either way, nothing is sent to it or accepted from it.
+#[derive(Debug)]
+pub enum Untrusted {
+    /// Who the process runs as couldn't be read.
+    Unknown(io::Error),
+    /// The process runs as someone other than the current process.
+    Mismatch(&'static str),
+}
+
+impl fmt::Display for Untrusted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(error) => write!(
+                f,
+                "can't tell who the process at the other end of the connection runs as, so it isn't trusted: {error}"
+            ),
+            Self::Mismatch(reason) => write!(
+                f,
+                "the process at the other end of the connection isn't trusted because {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Untrusted {}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io::{self, Write};
+    use std::path::Path;
     use std::process::Command;
 
     use super::DirError;
     use super::fs::{PrivateFile, check_private_dir, ensure_private_dir};
+    use super::ipc::{self, Endpoint, Listener};
 
     /// Assert that `result` refuses a directory because of `expected`.
     pub(super) fn assert_refused(result: Result<(), DirError>, expected: &str) {
@@ -72,6 +122,20 @@ pub(crate) mod tests {
             Err(DirError::Insecure { reason, .. }) => assert_eq!(reason, expected),
             other => panic!("expected a refusal because {expected}, got {other:?}"),
         }
+    }
+
+    /// An endpoint that no other test uses: a socket in `temp`, or on Windows
+    /// a pipe named after it. `temp` is a new temporary directory.
+    pub(crate) fn test_endpoint(temp: &Path) -> Endpoint {
+        #[cfg(unix)]
+        let path = temp.join("daemon.sock");
+        #[cfg(windows)]
+        let path = format!(
+            r"\\.\pipe\op-cache-test-{}",
+            temp.file_name().unwrap().display()
+        )
+        .into();
+        Endpoint::new(path).unwrap()
     }
 
     /// Whether the calling test, named `name`, should run its checks in this
@@ -105,6 +169,42 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[tokio::test]
+    async fn both_ends_of_a_connection_trust_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(temp.path());
+        let mut listener = Listener::bind(&endpoint).unwrap();
+
+        let (server, client) = tokio::join!(listener.accept(), ipc::connect(&endpoint));
+        let (server, client) = (server.unwrap(), client.unwrap());
+
+        ipc::verify_client(&server).unwrap();
+        ipc::verify_server(&client).unwrap();
+    }
+
+    #[tokio::test]
+    async fn endpoint_is_listening_only_while_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(temp.path());
+        assert!(!ipc::is_listening(&endpoint));
+
+        let listener = Listener::bind(&endpoint).unwrap();
+        assert!(ipc::is_listening(&endpoint));
+
+        drop(listener);
+        assert!(!ipc::is_listening(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn connecting_with_nothing_listening_is_not_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(temp.path());
+
+        let error = ipc::connect(&endpoint).await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
