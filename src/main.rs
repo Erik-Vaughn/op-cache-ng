@@ -1,6 +1,4 @@
-// `cache`, `daemon`, `identity`, `key`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
-#[allow(dead_code)]
-mod cache;
+// `daemon`, `identity`, `key`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
 #[allow(dead_code)]
 mod daemon;
 #[allow(dead_code)]

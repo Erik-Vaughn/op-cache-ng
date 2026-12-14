@@ -10,15 +10,12 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Log a line formatted as by `format!`.
-// No caller until the server and lifecycle modules log events.
-#[allow(unused_macros)]
 macro_rules! log {
     ($($arg:tt)*) => {
         $crate::daemon::log::write_line(format_args!($($arg)*))
     };
 }
 
-#[allow(unused_imports)]
 pub(crate) use log;
 
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;

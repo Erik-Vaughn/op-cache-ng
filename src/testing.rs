@@ -1,8 +1,27 @@
-//! What tests of more than one module share.
+//! What tests of more than one module share: waiting with a limit, and the
+//! real daemon's server.
 
 use std::ffi::OsString;
+use std::future;
+use std::time::Duration;
 
+use tempfile::TempDir;
+
+use crate::daemon::{Cache, serve};
 use crate::key::Key;
+use crate::platform::ipc::{Endpoint, Listener};
+use crate::platform::tests::test_endpoint;
+
+/// How long a test waits for what it runs to finish, so a daemon or client
+/// that doesn't fails the test instead of hanging the run.
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run `future`, failing the test if it doesn't finish within [`TIMEOUT`].
+pub async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(TIMEOUT, future)
+        .await
+        .expect("the test didn't finish in time")
+}
 
 /// A reference whose value can be cached.
 pub const REFERENCE: &str = "op://vault/item/field";
@@ -43,4 +62,63 @@ pub fn key(n: u8) -> Key {
 /// A lookup result that found `value`, as a test compares it.
 pub fn hit(value: &[u8]) -> Option<Vec<u8>> {
     Some(value.to_vec())
+}
+
+/// A cache that holds up to 100 entries for 60 seconds.
+pub fn test_cache() -> Cache {
+    Cache::new(Duration::from_secs(60), 100)
+}
+
+/// Run the real daemon's server on the listener `bind` produces, with an
+/// empty cache, until `stop` is done, while `client` runs, and return what
+/// `client` does.
+pub async fn real_daemon<T>(
+    bind: impl Future<Output = Listener>,
+    stop: impl Future<Output = ()>,
+    client: impl Future<Output = T>,
+) -> T {
+    let daemon = async {
+        serve(bind.await, test_cache(), stop).await;
+    };
+    within(async { tokio::join!(daemon, client).1 }).await
+}
+
+/// An endpoint that no other test uses: a socket in a new temporary
+/// directory, or on Windows a pipe named after one.
+pub struct TempEndpoint {
+    pub endpoint: Endpoint,
+    _temp: TempDir,
+}
+
+impl TempEndpoint {
+    pub fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        Self {
+            endpoint: test_endpoint(temp.path()),
+            _temp: temp,
+        }
+    }
+
+    /// Serve the endpoint with the daemon's server until `stop` completes or
+    /// a client asks the daemon to stop, run `client` meanwhile, and return
+    /// what it does once both are done.
+    pub async fn serve<T>(
+        &self,
+        stop: impl Future<Output = ()>,
+        client: impl Future<Output = T>,
+    ) -> T {
+        serve_endpoint(&self.endpoint, stop, client).await
+    }
+}
+
+/// Serve `endpoint` with the daemon's server until `stop` completes or a
+/// client asks the daemon to stop, run `client` meanwhile, and return what it
+/// does once both are done.
+pub async fn serve_endpoint<T>(
+    endpoint: &Endpoint,
+    stop: impl Future<Output = ()>,
+    client: impl Future<Output = T>,
+) -> T {
+    let listener = Listener::bind(endpoint).unwrap();
+    real_daemon(future::ready(listener), stop, client).await
 }
