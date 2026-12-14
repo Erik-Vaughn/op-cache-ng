@@ -1,16 +1,19 @@
-//! What tests of more than one module share: waiting with a limit, and the
-//! real daemon's server.
+//! What tests of more than one module share: waiting with a limit, the
+//! frames a fake daemon answers with, and the fake daemon itself.
 
 use std::ffi::OsString;
 use std::future;
 use std::time::Duration;
 
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
+use crate::client::session::request_name;
 use crate::daemon::{Cache, serve};
 use crate::key::Key;
 use crate::platform::ipc::{Endpoint, Listener};
 use crate::platform::tests::test_endpoint;
+use crate::protocol::{BUILD, PROTOCOL, Request, Response, read_frame, write_frame};
 
 /// How long a test waits for what it runs to finish, so a daemon or client
 /// that doesn't fails the test instead of hanging the run.
@@ -82,6 +85,20 @@ pub fn hit(value: &[u8]) -> Option<Vec<u8>> {
     Some(value.to_vec())
 }
 
+/// A fake daemon's answer: the frame for `response`.
+pub fn answer(response: Response<'_>) -> Option<Zeroizing<Vec<u8>>> {
+    Some(response.encode().unwrap())
+}
+
+/// A `Welcome` from a daemon of this version, as a fake daemon's answer.
+pub fn welcome() -> Option<Zeroizing<Vec<u8>>> {
+    answer(Response::Welcome {
+        protocol: PROTOCOL,
+        build: BUILD,
+        pid: 1,
+    })
+}
+
 /// A cache that holds up to 100 entries for 60 seconds.
 pub fn test_cache() -> Cache {
     Cache::new(Duration::from_secs(60), 100)
@@ -139,4 +156,38 @@ pub async fn serve_endpoint<T>(
 ) -> T {
     let listener = Listener::bind(endpoint).unwrap();
     real_daemon(future::ready(listener), stop, client).await
+}
+
+/// Run a fake daemon at `endpoint` while `client` runs, and return what
+/// `client` does and the name of each request the fake received. The fake
+/// takes one connection and answers each request on it with the next of
+/// `answers`: a frame, or `None` to close the connection instead. Once out of
+/// answers, it reads requests without answering them until the client hangs
+/// up. Once the connection is closed, the fake stops listening, unless
+/// `keep_listening`, in which case it stops once `client` is done.
+pub async fn fake_daemon<T>(
+    endpoint: &Endpoint,
+    answers: Vec<Option<Zeroizing<Vec<u8>>>>,
+    keep_listening: bool,
+    client: impl Future<Output = T>,
+) -> (T, Vec<&'static str>) {
+    let mut listener = Listener::bind(endpoint).unwrap();
+    let daemon = async move {
+        let mut stream = listener.accept().await.unwrap();
+        let mut answers = answers.into_iter();
+        let mut received = Vec::new();
+        // A read fails if the client hangs up partway through a frame.
+        while let Ok(Some(payload)) = read_frame(&mut stream).await {
+            received.push(request_name(&Request::decode(&payload).unwrap()));
+            match answers.next() {
+                Some(Some(frame)) => write_frame(&mut stream, &frame).await.unwrap(),
+                Some(None) => break,
+                None => {}
+            }
+        }
+        drop(stream);
+        (received, keep_listening.then_some(listener))
+    };
+    let (value, (received, _listener)) = within(async { tokio::join!(client, daemon) }).await;
+    (value, received)
 }
