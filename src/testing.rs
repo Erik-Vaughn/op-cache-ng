@@ -26,6 +26,24 @@ pub async fn within<T>(future: impl Future<Output = T>) -> T {
 /// A reference whose value can be cached.
 pub const REFERENCE: &str = "op://vault/item/field";
 
+/// A socket path the daemon accepts.
+#[cfg(unix)]
+pub const SOCKET: &str = "/tmp/op-cache-test/daemon.sock";
+#[cfg(windows)]
+pub const SOCKET: &str = r"\\.\pipe\op-cache-test";
+
+/// A socket path the daemon can't use.
+#[cfg(unix)]
+pub fn unusable_socket() -> &'static str {
+    "op-cache/daemon.sock"
+}
+
+/// A pipe path the daemon can't use.
+#[cfg(windows)]
+pub fn unusable_socket() -> &'static str {
+    r"C:\op-cache\daemon"
+}
+
 /// The empty value, a trailing newline, an embedded NUL and invalid UTF-8.
 pub const SAMPLES: [&[u8]; 4] = [b"", b"line\n", b"a\0b", b"\xff\xfe"];
 

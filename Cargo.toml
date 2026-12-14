@@ -12,7 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = { version = "1.8", features = ["zeroize"] }
+serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "signal", "time"] }
+# Without the default "display" feature, which only writes TOML.
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]

@@ -1,4 +1,6 @@
-// `daemon`, `identity`, `key`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
+// `config`, `daemon`, `identity`, `key`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
+#[allow(dead_code)]
+mod config;
 #[allow(dead_code)]
 mod daemon;
 #[allow(dead_code)]
