@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = { version = "1.8", features = ["zeroize"] }
-tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "time"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "signal", "time"] }
 zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]

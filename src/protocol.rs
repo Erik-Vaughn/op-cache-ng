@@ -15,6 +15,7 @@
 //! receiver decides where its one copy of each secret goes. Encoded frames
 //! are wiped when dropped.
 
+mod io;
 mod wire;
 
 use std::fmt;
@@ -24,9 +25,11 @@ use zeroize::Zeroizing;
 use crate::key::Key;
 use wire::{LENGTH_LEN, Reader};
 
-// `io`, added with the daemon, is the first user of these.
-#[allow(unused_imports)]
 pub use wire::{HEADER_LEN, MAX_PAYLOAD, payload_len};
+
+// Nothing outside the tests uses these until the server does.
+#[allow(unused_imports)]
+pub use io::{read_frame, write_frame};
 
 /// The protocol version this build speaks. It changes whenever an encoding
 /// does, other than the four that never change.
@@ -333,9 +336,13 @@ impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+
+    use tokio::io::BufWriter;
+
     use super::{
         BUILD, Error, HEADER_LEN, MAX_PAYLOAD, PROTOCOL, Request, Response, SecretBytes, Stats,
-        ValuesBudget, payload_len,
+        ValuesBudget, payload_len, read_frame, write_frame,
     };
     use crate::key::Key;
     use crate::testing::SAMPLES;
@@ -702,5 +709,85 @@ mod tests {
             format!("{:?}", SecretBytes::new(VALUE)),
             "SecretBytes(<redacted>)"
         );
+    }
+
+    /// Every frame comes back as its exact payload, in order, and the stream
+    /// ending after the last one reads as no frame. The stream holds three
+    /// bytes at a time, so headers and payloads arrive in pieces.
+    #[tokio::test]
+    async fn frames_survive_a_trip_through_a_stream() {
+        let requests = requests();
+        let responses = responses();
+        let frames: Vec<_> = requests
+            .iter()
+            .map(Request::encode)
+            .chain(responses.iter().map(Response::encode))
+            .map(Result::unwrap)
+            .collect();
+        let (mut sender, mut receiver) = tokio::io::duplex(3);
+        let send = async {
+            for frame in &frames {
+                write_frame(&mut sender, frame).await.unwrap();
+            }
+            drop(sender);
+        };
+        let receive = async {
+            let mut payloads = Vec::new();
+            while let Some(payload) = read_frame(&mut receiver).await.unwrap() {
+                payloads.push(payload);
+            }
+            payloads
+        };
+        let ((), payloads) = tokio::join!(send, receive);
+        let received: Vec<&[u8]> = payloads.iter().map(|payload| &payload[..]).collect();
+        let sent: Vec<&[u8]> = frames.iter().map(|frame| &frame[HEADER_LEN..]).collect();
+        assert_eq!(received, sent);
+    }
+
+    /// Only a stream that ends before a frame starts ends cleanly, so a peer
+    /// that hangs up partway through a frame isn't mistaken for one that's
+    /// done.
+    #[tokio::test]
+    async fn streams_ending_partway_through_a_frame_are_errors() {
+        let frame = Request::Lookup { keys: vec![A] }.encode().unwrap();
+        assert!(read_frame(&mut &frame[..0]).await.unwrap().is_none());
+        for len in 1..frame.len() {
+            let Err(error) = read_frame(&mut &frame[..len]).await else {
+                panic!("{len} bytes of a frame were read as a whole one");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnexpectedEof, "{len} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_refused_before_their_payload_is_read() {
+        let max = u32::try_from(MAX_PAYLOAD).unwrap();
+        let oversized = [&(max + 1).to_be_bytes()[..], b"rest"].concat();
+        let mut stream = &oversized[..];
+        let Err(error) = read_frame(&mut stream).await else {
+            panic!("an oversized frame was read");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<Error>()),
+            Some(&Error::TooLarge(MAX_PAYLOAD + 1))
+        );
+        assert_eq!(stream, b"rest");
+
+        let mut largest = max.to_be_bytes().to_vec();
+        largest.resize(HEADER_LEN + MAX_PAYLOAD, 0);
+        let payload = read_frame(&mut &largest[..]).await.unwrap().unwrap();
+        assert_eq!(payload.len(), MAX_PAYLOAD);
+    }
+
+    /// A writer that buffers doesn't hold the frame back from the peer.
+    #[tokio::test]
+    async fn written_frames_are_flushed() {
+        let frame = Request::Stats.encode().unwrap();
+        let mut writer = BufWriter::new(Vec::new());
+        write_frame(&mut writer, &frame).await.unwrap();
+        assert_eq!(writer.get_ref(), &*frame);
     }
 }
