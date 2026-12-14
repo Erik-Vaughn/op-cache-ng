@@ -7,10 +7,8 @@ mod lifecycle;
 pub(crate) mod log;
 mod server;
 
-pub use lifecycle::{Settings, run};
-// Nothing calls this until the client starts the daemon.
-#[allow(unused_imports)]
 pub use lifecycle::ALREADY_RUNNING_EXIT_CODE;
+pub use lifecycle::{Settings, run};
 
 // The tests of other modules use the real server.
 #[cfg(test)]

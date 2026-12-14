@@ -3,13 +3,15 @@
 
 use std::ffi::OsString;
 use std::future;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use crate::client::session::request_name;
-use crate::daemon::{Cache, serve};
+use crate::config::Config;
+use crate::daemon::{Cache, Settings, serve};
 use crate::key::Key;
 use crate::platform::ipc::{Endpoint, Listener};
 use crate::platform::tests::test_endpoint;
@@ -24,6 +26,20 @@ pub async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(TIMEOUT, future)
         .await
         .expect("the test didn't finish in time")
+}
+
+/// A config with `endpoint` and `op_path`, and a value for each other setting.
+pub fn test_config(endpoint: Endpoint, op_path: PathBuf) -> Config {
+    Config {
+        daemon: Settings {
+            endpoint,
+            ttl: Duration::from_secs(60),
+            max_entries: 100,
+            lock_memory: false,
+        },
+        op_path,
+        op_timeout: Duration::from_secs(30),
+    }
 }
 
 /// A reference whose value can be cached.
@@ -95,6 +111,16 @@ pub fn welcome() -> Option<Zeroizing<Vec<u8>>> {
     answer(Response::Welcome {
         protocol: PROTOCOL,
         build: BUILD,
+        pid: 1,
+    })
+}
+
+/// A `Welcome` from a daemon of this protocol and another build, as a fake
+/// daemon's answer.
+pub fn other_version() -> Option<Zeroizing<Vec<u8>>> {
+    answer(Response::Welcome {
+        protocol: PROTOCOL,
+        build: "0.0.0-other",
         pid: 1,
     })
 }
