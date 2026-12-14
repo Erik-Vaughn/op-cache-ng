@@ -1,1 +1,8 @@
+// `secret` and `testing` have no callers until later modules use them.
+#[allow(dead_code)]
+mod secret;
+#[cfg(test)]
+#[allow(dead_code)]
+mod testing;
+
 fn main() {}

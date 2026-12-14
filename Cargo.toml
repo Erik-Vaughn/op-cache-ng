@@ -9,3 +9,6 @@ license = "MIT"
 [[bin]]
 name = "op-cache"
 path = "src/main.rs"
+
+[dependencies]
+zeroize = "1.9"
