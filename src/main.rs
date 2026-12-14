@@ -1,4 +1,6 @@
-// `identity`, `key`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
+// `cache`, `identity`, `key`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
+#[allow(dead_code)]
+mod cache;
 #[allow(dead_code)]
 mod identity;
 #[allow(dead_code)]
