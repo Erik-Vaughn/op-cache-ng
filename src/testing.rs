@@ -45,6 +45,12 @@ pub fn test_config(endpoint: Endpoint, op_path: PathBuf) -> Config {
 /// A reference whose value can be cached.
 pub const REFERENCE: &str = "op://vault/item/field";
 
+/// A reference for tests that need two different ones, with `SECOND`.
+pub const FIRST: &str = "op://vault/item/first";
+
+/// Another reference.
+pub const SECOND: &str = "op://vault/item/second";
+
 /// A socket path the daemon accepts.
 #[cfg(unix)]
 pub const SOCKET: &str = "/tmp/op-cache-test/daemon.sock";
