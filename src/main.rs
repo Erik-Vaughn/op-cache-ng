@@ -1,4 +1,6 @@
-// `secret`, `reference` and `testing` have no callers until later modules use them.
+// `identity`, `reference`, `secret` and `testing` have no callers until later modules use them.
+#[allow(dead_code)]
+mod identity;
 #[allow(dead_code)]
 mod reference;
 #[allow(dead_code)]
