@@ -1,0 +1,213 @@
+//! The command line.
+
+use std::ffi::OsString;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::daemon::Settings;
+use crate::platform::EndpointError;
+use crate::platform::ipc::Endpoint;
+
+/// The command line. Its description is the one in Cargo.toml.
+#[derive(Debug, Parser)]
+#[command(name = "op-cache", version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// What op-cache is asked to do.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the daemon
+    // Only the client starts the daemon, so it's left out of the help.
+    #[command(hide = true)]
+    Daemon(DaemonArgs),
+}
+
+/// The settings the daemon runs with.
+// The client always passes the settings from its config, `--lock-memory` only
+// when it's on, so none has a default here and the daemon never reads the
+// config.
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Where the daemon listens
+    #[arg(long)]
+    socket_path: PathBuf,
+    /// How long the daemon keeps a secret, in seconds
+    #[arg(long)]
+    ttl_seconds: NonZeroU64,
+    /// How many secrets the daemon keeps at most
+    #[arg(long)]
+    max_entries: NonZeroUsize,
+    /// Keep all of the daemon's memory out of swap
+    #[arg(long)]
+    lock_memory: bool,
+}
+
+impl DaemonArgs {
+    /// The settings these arguments give the daemon, or why it can't use the
+    /// socket path.
+    pub fn into_settings(self) -> Result<Settings, EndpointError> {
+        Ok(Settings {
+            endpoint: Endpoint::new(self.socket_path)?,
+            ttl: Duration::from_secs(self.ttl_seconds.get()),
+            max_entries: self.max_entries.get(),
+            lock_memory: self.lock_memory,
+        })
+    }
+
+    /// The arguments of the hidden `daemon` command that start the daemon with
+    /// `settings`. The TTL is whole seconds.
+    pub fn to_args(settings: &Settings) -> Vec<OsString> {
+        let mut args = vec![
+            OsString::from("daemon"),
+            "--socket-path".into(),
+            settings.endpoint.path().into(),
+            "--ttl-seconds".into(),
+            settings.ttl.as_secs().to_string().into(),
+            "--max-entries".into(),
+            settings.max_entries.to_string().into(),
+        ];
+        if settings.lock_memory {
+            args.push("--lock-memory".into());
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Command, DaemonArgs};
+    use crate::platform::ipc::Endpoint;
+    use crate::testing::{SOCKET, unusable_socket};
+
+    /// Arguments for `op-cache daemon` that set every setting but
+    /// `--lock-memory`, each followed by its value.
+    const DAEMON_ARGS: [&str; 6] = [
+        "--socket-path",
+        SOCKET,
+        "--ttl-seconds",
+        "60",
+        "--max-entries",
+        "5",
+    ];
+
+    /// What `op-cache daemon` makes of `args`.
+    fn parse_daemon<S: Into<OsString> + Clone>(args: &[S]) -> Result<DaemonArgs, clap::Error> {
+        let args = [OsString::from("op-cache"), OsString::from("daemon")]
+            .into_iter()
+            .chain(args.iter().cloned().map(Into::into));
+        match Cli::try_parse_from(args)?.command {
+            Command::Daemon(args) => Ok(args),
+        }
+    }
+
+    /// `DAEMON_ARGS` without `name` and its value.
+    fn without(name: &str) -> Vec<String> {
+        DAEMON_ARGS
+            .chunks(2)
+            .filter(|pair| pair[0] != name)
+            .flatten()
+            .map(|arg| (*arg).to_owned())
+            .collect()
+    }
+
+    /// `DAEMON_ARGS` with `name` set to `value` instead. The value follows an
+    /// `=`, so one that starts with `-` isn't taken for an option.
+    fn with(name: &str, value: &str) -> Vec<String> {
+        let mut args = without(name);
+        args.push(format!("{name}={value}"));
+        args
+    }
+
+    #[test]
+    fn command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn every_daemon_setting_is_read() {
+        let args = [&DAEMON_ARGS[..], &["--lock-memory"]].concat();
+
+        let settings = parse_daemon(&args).unwrap().into_settings().unwrap();
+
+        assert_eq!(settings.endpoint.path(), Path::new(SOCKET));
+        assert_eq!(settings.ttl, Duration::from_secs(60));
+        assert_eq!(settings.max_entries, 5);
+        assert!(settings.lock_memory);
+    }
+
+    #[test]
+    fn daemon_locks_memory_only_when_asked() {
+        let settings = parse_daemon(&DAEMON_ARGS).unwrap().into_settings().unwrap();
+
+        assert!(!settings.lock_memory);
+    }
+
+    #[test]
+    fn every_other_daemon_setting_is_required() {
+        for name in ["--socket-path", "--ttl-seconds", "--max-entries"] {
+            let error = parse_daemon(&without(name)).unwrap_err();
+
+            assert_eq!(
+                error.kind(),
+                ErrorKind::MissingRequiredArgument,
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_limits_must_be_at_least_1() {
+        for name in ["--ttl-seconds", "--max-entries"] {
+            for value in ["0", "-1"] {
+                let error = parse_daemon(&with(name, value)).unwrap_err();
+
+                assert_eq!(
+                    error.kind(),
+                    ErrorKind::ValueValidation,
+                    "{name}={value}: {error}"
+                );
+            }
+            parse_daemon(&with(name, "1")).unwrap();
+        }
+    }
+
+    #[test]
+    fn socket_path_the_daemon_cant_use_is_refused() {
+        let path = unusable_socket();
+
+        let error = parse_daemon(&with("--socket-path", path))
+            .unwrap()
+            .into_settings()
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            Endpoint::new(path.into()).unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn daemon_is_left_out_of_the_help() {
+        let help = Cli::command().render_help().to_string();
+
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("daemon")),
+            "{help}"
+        );
+    }
+}

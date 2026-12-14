@@ -1,4 +1,6 @@
-// `config`, `daemon`, `identity`, `key`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
+// `cli`, `config`, `identity`, `key`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
+#[allow(dead_code)]
+mod cli;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
@@ -19,4 +21,29 @@ mod secret;
 #[allow(dead_code)]
 mod testing;
 
-fn main() {}
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use cli::{Cli, Command, DaemonArgs};
+use daemon::log::log;
+
+fn main() -> ExitCode {
+    match Cli::parse().command {
+        Command::Daemon(args) => run_daemon(args),
+    }
+}
+
+/// Run the daemon with the settings on the command line.
+fn run_daemon(args: DaemonArgs) -> ExitCode {
+    let settings = match args.into_settings() {
+        Ok(settings) => settings,
+        Err(error) => {
+            log!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // SAFETY: the process has one thread. Nothing before this starts another,
+    // and clap doesn't.
+    ExitCode::from(unsafe { daemon::run(settings) })
+}
