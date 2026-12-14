@@ -2,6 +2,9 @@
 
 use std::ffi::OsString;
 
+/// A reference whose value can be cached.
+pub const REFERENCE: &str = "op://vault/item/field";
+
 /// The empty value, a trailing newline, an embedded NUL and invalid UTF-8.
 pub const SAMPLES: [&[u8]; 4] = [b"", b"line\n", b"a\0b", b"\xff\xfe"];
 
