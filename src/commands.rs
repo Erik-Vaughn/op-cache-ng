@@ -3,7 +3,10 @@
 //! with `op-cache: `, and the command exits with 1. A warning is reported the
 //! same way, but the command still succeeds.
 
+pub mod clear;
 pub mod read;
+pub mod stats;
+pub mod status;
 pub mod stop;
 
 use std::env;

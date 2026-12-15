@@ -26,6 +26,12 @@ pub struct Cli {
 pub enum Command {
     /// Print a secret, from the cache when it's there
     Read(ReadArgs),
+    /// Show whether the daemon is running, with its process ID and version
+    Status,
+    /// Show how many secrets are cached and how often reads found them
+    Stats,
+    /// Forget every cached secret, leaving the daemon running
+    Clear,
     /// Stop the daemon, which forgets every cached secret
     Stop,
     /// Run the daemon

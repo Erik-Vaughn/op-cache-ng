@@ -554,6 +554,7 @@ fn assert_stopped_cleanly(sandbox: &Sandbox, reason: &str) {
     // Dropping the listener removes the socket.
     #[cfg(unix)]
     assert!(!sandbox.dir.path().join("run").join("daemon.sock").exists());
+    assert_eq!(sandbox.stdout(&["status"]), "daemon not running\n");
 
     let op_calls = sandbox.op_calls();
     assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
@@ -597,6 +598,7 @@ fn daemon_stops_when_its_socket_is_deleted() {
     assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
 
     fs::remove_file(sandbox.dir.path().join("run").join("daemon.sock")).unwrap();
+    assert_eq!(sandbox.stdout(&["status"]), "daemon not running\n");
 
     wait_until_within(
         Duration::from_secs(40),
@@ -610,8 +612,31 @@ fn daemon_stops_when_its_socket_is_deleted() {
 fn commands_that_read_no_secret_start_no_daemon() {
     let sandbox = Sandbox::new();
 
-    assert_eq!(sandbox.stdout(&["stop"]), "daemon not running\n");
-    sandbox.assert_no_daemon("stop");
+    for command in ["status", "stats", "clear", "stop"] {
+        assert_eq!(
+            sandbox.stdout(&[command]),
+            "daemon not running\n",
+            "{command}"
+        );
+        sandbox.assert_no_daemon(command);
+    }
+}
+
+#[test]
+fn status_names_the_running_daemon() {
+    let sandbox = Sandbox::new();
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+
+    let status = sandbox.stdout(&["status"]);
+
+    assert_eq!(
+        status,
+        format!(
+            "daemon running (pid {}, version {})\n",
+            daemon_pid(&sandbox),
+            env!("CARGO_PKG_VERSION")
+        )
+    );
 }
 
 /// The daemon keeps other processes of the user's out of its memory, and
@@ -671,6 +696,42 @@ fn daemon_hardens_itself() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn stats_count_lookups_and_clear_empties_the_cache() {
+    let sandbox = Sandbox::new();
+    for _ in 0..2 {
+        assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+    }
+
+    assert_eq!(
+        sandbox.stdout(&["stats"]),
+        format!(
+            "Cache Statistics:\n  \
+             Entries:  1\n  \
+             Size:     {} bytes\n  \
+             Hits:     1\n  \
+             Misses:   1\n  \
+             Hit Rate: 50.0%\n",
+            SECRET.len()
+        )
+    );
+
+    assert_eq!(sandbox.stdout(&["clear"]), "cache cleared\n");
+    assert_eq!(
+        sandbox.stdout(&["stats"]),
+        "Cache Statistics:\n  \
+         Entries:  0\n  \
+         Size:     0 bytes\n  \
+         Hits:     0\n  \
+         Misses:   0\n  \
+         Hit Rate: n/a\n"
+    );
+
+    // The cache is empty, so op reads the secret again.
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+    assert_eq!(sandbox.op_calls(), 2);
 }
 
 #[test]
