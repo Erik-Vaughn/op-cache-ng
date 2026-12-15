@@ -66,6 +66,10 @@ pub struct RunArgs {
     /// Read the secrets with op, without the cache or the daemon
     #[arg(long)]
     pub no_cache: bool,
+    /// A .env file whose variables are set for the command, with secret
+    /// references replaced. Later files win, and all win over the environment.
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Vec<PathBuf>,
     /// The command to run, followed by its arguments
     // Everything from the program on is the command's, options included, so
     // no `--` is needed before it.
