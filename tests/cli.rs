@@ -1,6 +1,9 @@
 //! End-to-end tests that run op-cache with a fake `op` and a daemon of the
 //! test's own, which listens where a temporary config says.
 
+#[cfg(windows)]
+#[path = "support/privilege.rs"]
+mod privilege;
 #[path = "support/script.rs"]
 mod script;
 
@@ -736,6 +739,12 @@ fn daemon_hardens_itself() {
         // The daemon lets the user's processes see that it's running, which
         // also shows that the pid is its own.
         open(PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
+        // With the debug privilege, as on the GitHub Actions runners, any
+        // process can be opened whatever its access list says.
+        if privilege::debug_privilege_enabled() {
+            eprintln!("skipped: the debug privilege is enabled, so access lists don't apply");
+            return;
+        }
         let error = open(PROCESS_VM_READ).unwrap_err();
         assert_eq!(
             error.raw_os_error(),
