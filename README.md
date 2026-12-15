@@ -1,3 +1,216 @@
 # op-cache-ng
 
-A local caching proxy for the 1Password CLI. Work in progress.
+A local caching proxy for the 1Password CLI. The command is `op-cache`.
+
+## Why?
+
+Every `op read` runs the 1Password CLI, which has to ask the 1Password app or service for the secret. Scripts that read the same secrets again and again, such as shell startup files and build steps, wait for that each time.
+
+`op-cache` keeps the secrets `op` read in a local daemon's memory for a while, 15 minutes by default, so reading one again doesn't run `op` at all. `op-cache read` and `op-cache run` stand in for `op read` and `op run`.
+
+## Installation
+
+op-cache runs on Linux and Windows. Building it takes Rust 1.100 or later, and reading secrets takes the 1Password CLI, `op`.
+
+From a checkout of this repository:
+
+```bash
+cargo install --path .
+```
+
+On Windows, run `op-cache stop` before you reinstall. Windows can't replace a running program, so `cargo install` fails while the daemon is running. A `read` or `run` that uses the cache starts the daemon again, so don't run either until the install finishes. On Linux there's no need to stop it: the next `read` or `run` that uses the cache replaces a daemon left running by another version.
+
+### Upgrading from op-cache 0.x
+
+Both packages install a command named `op-cache`, and the new one can't talk to the old daemon.
+
+1. Run `op-cache stop` while the old command is still installed.
+2. Run `cargo uninstall op-cache`.
+3. Install op-cache-ng as above.
+4. Move your settings from `config.yaml` to `config.toml`, in the same folder (see [Configuration](#configuration)). Until you do, each command warns that `config.yaml` isn't read.
+
+## Usage
+
+```bash
+# Print a secret, from the cache when it's there
+op-cache read op://vault/item/field
+
+# Read it from a given account, by sign-in address, ID or email
+op-cache read --account my.1password.com op://vault/item/field
+
+# Run a command with each secret reference in its environment replaced by the secret
+op-cache run ./my-app
+
+# Show whether the daemon is running, with its process ID and version
+op-cache status
+
+# Show how many secrets are cached and how often reads found them
+op-cache stats
+
+# Forget every cached secret, leaving the daemon running
+op-cache clear
+
+# Stop the daemon, which forgets every cached secret
+op-cache stop
+```
+
+`read` and `run` start the daemon when they need it. `status`, `stats`, `clear` and `stop` never do: when no daemon is running, they print `daemon not running`.
+
+`read` prints the secret's exact bytes and nothing after them, like `op read --no-newline`. If you need a trailing newline, use `op-cache read op://vault/item/field && echo`.
+
+Errors and warnings each go to stderr as one line that starts with `op-cache:`. After a warning, such as one saying the cache couldn't be used, the command still succeeds. After an error, it exits with 1.
+
+### Running commands with secrets
+
+`op-cache run` replaces each environment variable whose value starts with `op://` with its secret, read through the cache, and runs the command with every other variable as it was, including names and values that aren't valid Unicode. A reference that several variables hold is read once. Everything from the program onward belongs to the command, so its own options reach it unchanged and no `--` is needed. When no variable holds a reference, `run` reads nothing and starts no daemon.
+
+The command isn't run if `op` can't read a secret, an `op://` value isn't valid UTF-8, or a secret contains a NUL byte, which no environment variable can hold. On Windows, a secret must also be valid UTF-8, since a variable's value there is text. The error names the variable, or is what `op` reported.
+
+On Linux, the command replaces the `op-cache` process. Windows can't replace a process, so there `op-cache` waits for the command, leaves Ctrl+C and Ctrl+Break to it, and exits with its exit code. A command that can't be started is reported as an error.
+
+Unlike `op run`, `op-cache run` doesn't mask secrets in the command's output.
+
+```bash
+export DATABASE_URL="op://Private/DB/url"
+export API_KEY="op://Private/API/token"
+op-cache run ./my-app
+op-cache run docker compose up
+```
+
+In PowerShell:
+
+```powershell
+$env:API_KEY = "op://Private/API/token"
+op-cache run .\my-app.exe
+```
+
+### Example
+
+```console
+$ op-cache read op://Private/API/token && echo
+sk-abc123
+
+$ op-cache stats
+Cache Statistics:
+  Entries:  1
+  Size:     9 bytes
+  Hits:     0
+  Misses:   1
+  Hit Rate: 0.0%
+
+$ op-cache read op://Private/API/token && echo
+sk-abc123
+
+$ op-cache stats
+Cache Statistics:
+  Entries:  1
+  Size:     9 bytes
+  Hits:     1
+  Misses:   1
+  Hit Rate: 50.0%
+
+$ op-cache status
+daemon running (pid 4242, version 0.1.0)
+```
+
+Before the first lookup, `stats` shows `Hit Rate: n/a`, since `0.0%` would suggest every lookup missed.
+
+## How It Works
+
+```
+┌─────────────┐   Unix socket (Linux)  ┌─────────────┐
+│  op-cache   │◄──────────────────────►│   Daemon    │
+│  (client)   │  named pipe (Windows)  │  (cache)    │
+└──────┬──────┘                        └─────────────┘
+       │
+       │ cache miss
+       ▼
+┌─────────────┐
+│   op read   │
+└─────────────┘
+```
+
+1. The client works out a cache key for each reference, a hash of the reference and of the settings that pick the 1Password identity (see [Security](#security)). The daemon only ever sees these keys, never a reference or a token
+2. The client opens one connection to the daemon and looks up every key in one request
+3. For each secret the cache doesn't have, the client runs `op read --no-newline`, up to four at a time, then stores what `op` read in one request
+4. The first `read` or `run` that needs the daemon starts it in the background, with an empty environment (on Windows, only `SystemRoot`). A daemon left running by another version is stopped and replaced, which empties the cache
+5. If the daemon can't be started or doesn't answer in time, the client prints a warning and `op` reads every secret, so a broken cache never breaks a read. A daemon that fails the check on who is serving it (see [Security](#security)) is an error instead, and no secret is read at all
+
+The client, not the daemon, runs `op`. So `op` runs in your terminal session with your environment, and 1Password app integration works as it does when you run `op` yourself.
+
+Limits:
+
+- A secret is kept for `ttl_seconds`, 15 minutes by default
+- The cache holds at most `max_entries` secrets, 1000 by default, and at most 64 MiB of secrets in total. When it's full, the secrets closest to expiring are dropped to make room
+- A message between the client and the daemon holds at most 10 MiB. A secret larger than that, or `run`'s secrets when together they're larger, can't be stored: the command prints a warning, and the next read runs `op` again
+- The daemon has 5 seconds to start, and a start that fails is reported up to 2 seconds later, after the client's last connection attempt. It then has 2 seconds to answer each request
+- `op` has `op_timeout_seconds`, 30 by default, to read a secret, and is then stopped
+
+The daemon writes its process ID to a pid file, which also keeps a second daemon from starting, and one line per event to a log file, each starting with the time in UTC. The log is emptied each time a daemon starts. [Configuration](#configuration) says where both are.
+
+[docs/PROTOCOL.md](docs/PROTOCOL.md) describes, byte by byte, the messages the client and daemon send each other, and how the client makes each cache key.
+
+## Configuration
+
+Config file:
+
+- Linux: `$XDG_CONFIG_HOME/op-cache/config.toml`, or `~/.config/op-cache/config.toml` when `XDG_CONFIG_HOME` isn't set or isn't an absolute path
+- Windows: `%APPDATA%\op-cache\config\config.toml`
+
+`OP_CACHE_CONFIG` names a config file to read in place of that one. Unlike the default file, the one it names has to exist. An empty `OP_CACHE_CONFIG` is ignored. When there's no config file, or no home folder to look for one in, the defaults are used.
+
+```toml
+# socket_path: see below for the default and the rules on each system
+ttl_seconds = 900        # How long a secret is kept, in seconds (default: 15 minutes)
+max_entries = 1000       # How many secrets are kept at most
+op_path = "op"           # Path to the op CLI
+op_timeout_seconds = 30  # How long op gets to read a secret, in seconds
+lock_memory = false      # Linux only: lock the daemon's memory so secrets never reach swap
+```
+
+Every setting is optional. A key not listed above is an error, and so is a value of 0, so a misspelled or impossible setting isn't silently ignored. When the folder has a `config.yaml` and no `config.toml`, each command warns that `config.yaml` isn't read.
+
+### `socket_path` on Linux
+
+The default is `$XDG_RUNTIME_DIR/op-cache/daemon.sock`, or `/tmp/op-cache-<uid>/daemon.sock` if `XDG_RUNTIME_DIR` isn't set, isn't an absolute path, or makes the path too long for a socket.
+
+`socket_path` must be an absolute path ending in a file name, of at most 107 bytes (the limit for a socket on Linux). `~` isn't expanded. It can't end in `.pid` or `.log`, which name the daemon's own files. The pid file and log file are the socket's path with `.pid` and `.log` added. The socket, pid file and log file live in the same directory, which must be a real directory (not a symlink), owned by you, that gives no one else any permission. If the directory doesn't exist, `op-cache` creates it, and any missing parent directories, with mode 0700.
+
+### `socket_path` on Windows
+
+`socket_path` names a pipe. The default is `\\.\pipe\op-cache-daemon-<your SID>`, with `-elevated` added in an elevated process, so elevated and non-elevated commands each use their own daemon.
+
+A custom value must start with `\\.\pipe\`, be at most 256 UTF-16 units long (characters such as emoji count as two), and have a name after the prefix that works as a file name (none of `\ / : * ? " < > |` or control characters). In TOML, put it in single quotes, as in `socket_path = '\\.\pipe\my-op-cache'`, because double quotes treat backslashes as escapes.
+
+The pid file and log file are the pipe's name with `.pid` and `.log` added, in `%LOCALAPPDATA%\op-cache`. That folder must be a real folder (not a link or junction), owned by you, that gives access to no one besides you, SYSTEM, Administrators, CREATOR OWNER and OWNER RIGHTS. If it doesn't exist, `op-cache` creates it with access for you alone.
+
+### `lock_memory`
+
+On Linux, `lock_memory = true` only takes effect when the `RLIMIT_MEMLOCK` hard limit is unlimited, because every secret the daemon later receives must be locked too. With a finite limit, the daemon writes a warning to its log file and runs unlocked. To use it, make the limit unlimited, for example with `LimitMEMLOCK=infinity` in a systemd unit or a `memlock unlimited` line in `/etc/security/limits.conf`.
+
+On Windows, memory can't be kept out of the page file, so `lock_memory = true` only writes a warning to the log file.
+
+## Security
+
+- Secrets are kept in the daemon's memory, never in a file. Unless `lock_memory` takes effect, the system can swap that memory to disk
+- Only your own processes can talk to the daemon. Both sides check who is at the other end before anything is sent. Linux compares the socket peer's user ID (`SO_PEERCRED`). On Windows, the client checks the pipe's owner and the daemon's user and elevation, and the daemon checks the client's user and elevation. The pipe gives access to you alone and refuses remote clients
+- On Linux, the socket, pid file and log file are created 0600, in a directory only you can use. On Windows, the pid file and log file take their access from their folder (see [Configuration](#configuration))
+- The daemon keeps its memory away from your other processes, such as a debugger, and out of crash dumps. On Linux, it turns off core dumps and marks itself non-dumpable, so a process of yours can't attach to it or read its memory, and with `lock_memory` it locks its pages. On Windows, it keeps its heap out of Windows error reports, and lets your other processes only query, wait for and end it: they can't read or write its memory, start threads in it or debug it. Its threads can only be queried and waited for, and as its owner you can't widen these lists later. A step that fails is written to the log as a warning, and the daemon runs without it
+- Cached values are kept separate for each 1Password identity: the account (`--account` or `OP_ACCOUNT`), service-account token (`OP_SERVICE_ACCOUNT_TOKEN`), Connect server (`OP_CONNECT_HOST` and `OP_CONNECT_TOKEN`), session token (`OP_SESSION`), `OP_BIOMETRIC_UNLOCK_ENABLED`, config directory (`OP_CONFIG_DIR`), the names of any `OP_SESSION_*` variables, and on Linux the contents of `op`'s config file. These are hashed into the cache key, so the daemon never receives the tokens
+- Without `--account` or `OP_ACCOUNT`, `op` uses the account you most recently signed in to, which it records in its config file. On Linux, signing in to another account changes that file, so op-cache stops serving values cached under the previous one. 1Password doesn't document where `op` keeps that file on Windows, so op-cache doesn't read it there: if you use more than one account on Windows, set `OP_ACCOUNT` or pass `--account`, or run `op-cache clear` after switching accounts
+- Some references are never cached, so `op` reads them every time: one-time passwords (`?attribute=otp` or `?attr=otp`, including when `totp` is written in place of `otp`), a reference with any query parameter besides `attribute` or `attr` set to `type`, `value`, `id`, `purpose`, `content`, `size` or `name`, and `ssh-format=openssh`, and a reference containing `$` or `%`. References that differ only in case are cached separately
+- Secrets expire after the TTL, which counts time the machine spends asleep, so a secret whose TTL ran out during sleep is never served after waking. Cached values are wiped from memory within 30 seconds of expiring, or of waking if they expired during sleep, and at once when they're evicted or replaced or `op-cache clear` clears them
+- The log holds only a few fixed events, such as the daemon starting and stopping and the connections it refused. Nothing a client sends is logged except the protocol and build of a client that speaks another protocol, with the build cut to 64 characters, so no secret or reference reaches the log
+- The daemon stops cleanly on `op-cache stop`, and on Linux also on SIGTERM or SIGINT, as at system shutdown: it closes every connection, wipes the cache, removes its socket if the socket is still its own, and empties its pid file. On Linux it also stops this way when its socket is deleted or replaced, which it checks every 30 seconds, as when logout removes the runtime directory. On Windows the background daemon has no console to notify it, so sign-out or shutdown simply ends the process
+
+What this does not protect against: any process running as you can still ask the daemon for a secret it can name, without a 1Password prompt, until the TTL expires or you run `op-cache clear`. Such a process can also store a value of its own under a reference, and `read` and `run` then use it in place of the real secret until it expires or you run `op-cache clear`. This reaches further than `op` alone. 1Password authorizes `op` for one terminal session at a time (on Windows, for one calling process), and that authorization ends after 10 minutes unused, after 12 hours, or when 1Password locks ([1Password CLI app integration security](https://developer.1password.com/docs/cli/app-integration-security)). The cache outlives all three, and serves every process of yours, not just the terminal that read the secret.
+
+Plaintext copies also pass through the client process and through kernel socket, pipe and output buffers. The client wipes its own copies once it's done with them, but some are out of its reach, such as the one in the standard output buffer and those the standard library makes to start `run`'s command. On Linux, `run` replaces itself with your command, which hands its memory back to the kernel. On Windows, `run` keeps those copies in memory until your command exits.
+
+## Acknowledgments
+
+op-cache-ng is a rewrite of [op-cache](https://github.com/SamSaffron/op-cache) by Sam Saffron.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
