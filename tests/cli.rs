@@ -160,6 +160,14 @@ impl Sandbox {
     fn set_secret(&self, secret: &[u8]) {
         fs::write(self.dir.path().join("secret"), secret).unwrap();
     }
+
+    /// Write `show_script` in the sandbox, and return its path.
+    fn show(&self) -> String {
+        write_script(self.dir.path(), "show", &show_script())
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    }
 }
 
 impl Drop for Sandbox {
@@ -262,6 +270,33 @@ fn file_op() -> String {
 fn file_op() -> String {
     // `type` copies the file's bytes to a pipe as they are, NULs included.
     "type \"%~dp0secret\"".to_owned()
+}
+
+/// A program that prints `arg ` and the argument on a line for each of its
+/// arguments, then `OPC_A`, `OPC_B` and `OPC_PLAIN` as `NAME=value` lines.
+#[cfg(unix)]
+fn show_script() -> String {
+    r#"#!/bin/sh
+for arg in "$@"; do printf 'arg %s\n' "$arg"; done
+printf 'OPC_A=%s\nOPC_B=%s\nOPC_PLAIN=%s\n' "$OPC_A" "$OPC_B" "$OPC_PLAIN"
+"#
+    .to_owned()
+}
+
+#[cfg(windows)]
+fn show_script() -> String {
+    [
+        ":args",
+        "if \"%~1\"==\"\" goto vars",
+        "echo arg %~1",
+        "shift",
+        "goto args",
+        ":vars",
+        "echo OPC_A=%OPC_A%",
+        "echo OPC_B=%OPC_B%",
+        "echo OPC_PLAIN=%OPC_PLAIN%",
+    ]
+    .join("\r\n")
 }
 
 /// Run `command`, and return what it printed and how it exited. `args` are
@@ -505,6 +540,7 @@ fn secret_read_while_the_account_changes_is_not_cached() {
 #[test]
 fn secret_is_read_again_for_another_identity() {
     let sandbox = Sandbox::new();
+    let show = sandbox.show();
     // Read the secret with `args` after the reference and `vars` added, and
     // return how many times op has run.
     let read = |args: &[&str], vars: &[(&str, &str)]| {
@@ -523,7 +559,13 @@ fn secret_is_read_again_for_another_identity() {
     assert_eq!(read(&["--account", "team"], &[("OP_ACCOUNT", "other")]), 2);
     assert_eq!(read(&[], &[("OP_ACCOUNT", "other")]), 3);
 
-    assert_eq!(read(&["--account", "fresh"], &[]), 4);
+    // `run` reads with its own `--account` too.
+    let output = sandbox.run_with(
+        &["run", "--account", "fresh", &show],
+        &[("OPC_A", REFERENCE)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(sandbox.op_calls(), 4);
     assert_eq!(read(&["--account", "fresh"], &[]), 4);
 
     // Each token is an identity of its own.
