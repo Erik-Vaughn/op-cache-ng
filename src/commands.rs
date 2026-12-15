@@ -21,6 +21,7 @@ use std::process::{Command, ExitCode};
 use crate::client::session::{self, Session};
 use crate::client::{launch, resolve};
 use crate::config::{self, Config};
+use crate::dotenv;
 use crate::platform::process;
 use crate::reference::Reference;
 use crate::secret::Secret;
@@ -162,6 +163,8 @@ pub enum Error {
     NotRunning,
     /// A variable couldn't be given its secret.
     Variable(run::VariableError),
+    /// A `--env-file` couldn't be used.
+    EnvFile(dotenv::LoadError),
     /// The program couldn't be started.
     Start {
         /// The program, as it was given.
@@ -190,6 +193,7 @@ impl fmt::Display for Error {
             Self::Session(error) => write!(f, "{error}"),
             Self::NotRunning => write!(f, "{NOT_RUNNING}"),
             Self::Variable(error) => write!(f, "{error}"),
+            Self::EnvFile(error) => write!(f, "{error}"),
             Self::Start { program, error } => {
                 write!(f, "couldn't run {}: {error}", program.display())
             }

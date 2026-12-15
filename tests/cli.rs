@@ -964,6 +964,88 @@ fn run_with_no_cache_has_op_read_each_time_and_uses_no_daemon() {
 }
 
 #[test]
+fn run_env_file_sets_variables_over_the_environment_and_reads_its_references() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+    let file = sandbox.dir.path().join("first.env");
+    let later = sandbox.dir.path().join("later.env");
+    fs::write(
+        &file,
+        format!("# a comment\nexport OPC_A = {REFERENCE}\nOPC_B=ignored\nOPC_PLAIN=\"x-$OPC_B\"\n"),
+    )
+    .unwrap();
+    fs::write(&later, "OPC_B=from the later file # not this\n").unwrap();
+    let (file, later) = (file.to_str().unwrap(), later.to_str().unwrap());
+    // The environment's `OPC_A` is a reference too, which the file hides, so
+    // it's never read. `$OPC_B` is the value the file set above it.
+    let vars = [("OPC_A", OTP_REFERENCE), ("OPC_B", "from-env")];
+
+    for _ in 0..2 {
+        let output = sandbox.run_with(
+            &["run", "--env-file", file, "--env-file", later, &show],
+            &vars,
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert_eq!(
+            lines(&output.stdout),
+            [
+                format!("OPC_A={SECRET}"),
+                "OPC_B=from the later file".to_owned(),
+                "OPC_PLAIN=x-ignored".to_owned(),
+            ]
+        );
+    }
+    // The reference is read once, and then it's in the cache.
+    assert_eq!(sandbox.op_calls(), 1);
+}
+
+#[test]
+fn run_env_file_without_references_reads_nothing() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+    let file = sandbox.dir.path().join("plain.env");
+    fs::write(&file, "OPC_PLAIN=plain\n").unwrap();
+
+    let output = sandbox.run(&["run", "--env-file", file.to_str().unwrap(), &show]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(
+        lines(&output.stdout),
+        ["OPC_A=", "OPC_B=", "OPC_PLAIN=plain"]
+    );
+    assert_eq!(sandbox.op_calls(), 0);
+    sandbox.assert_no_daemon("");
+}
+
+#[test]
+fn run_stops_when_an_env_file_cant_be_used() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+    let bad = sandbox.dir.path().join("bad.env");
+    fs::write(&bad, format!("OPC_A={REFERENCE}\nBAD LINE\n")).unwrap();
+    let missing = sandbox.dir.path().join("missing.env");
+
+    for (file, expected) in [
+        (&bad, ": line 2, column 5: expected '='"),
+        (&missing, "can't read "),
+    ] {
+        let output = sandbox.run(&["run", "--env-file", file.to_str().unwrap(), &show]);
+
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        // The command never ran, and no secret was read.
+        assert_eq!(output.stdout, b"");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with("op-cache: "), "{stderr}");
+        assert!(stderr.contains(file.to_str().unwrap()), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+    assert_eq!(sandbox.op_calls(), 0);
+}
+
+#[test]
 fn run_falls_back_to_op_when_the_cache_cant_be_used() {
     let sandbox = Sandbox::new();
     sandbox.block_daemon();

@@ -3,6 +3,7 @@ mod client;
 mod commands;
 mod config;
 mod daemon;
+mod dotenv;
 mod identity;
 mod key;
 mod op;

@@ -44,6 +44,9 @@ op-cache read --no-cache op://vault/item/field
 # Run a command with each secret reference in its environment replaced by the secret
 op-cache run ./my-app
 
+# Also set the variables in a .env file, with its references replaced too
+op-cache run --env-file .env ./my-app
+
 # Show whether the daemon is running, with its process ID and version
 op-cache status
 
@@ -68,6 +71,15 @@ Errors and warnings each go to stderr as one line that starts with `op-cache:`. 
 ### Running commands with secrets
 
 `op-cache run` replaces each environment variable whose value starts with `op://` with its secret, read through the cache, and runs the command with every other variable as it was, including names and values that aren't valid Unicode. A reference that several variables hold is read once. Everything from the program onward belongs to the command, so its own options reach it unchanged and no `--` is needed. When no variable holds a reference, `run` reads nothing and starts no daemon.
+
+`--env-file FILE` sets the variables in a `.env` file for the command, and any whose value starts with `op://` are replaced with their secrets like the rest. Give it more than once to use several files: a file's variables win over the environment's, and a later file's over an earlier one's, as with `op run`. The file is read the way `op run` reads it, which is checked against `op` 2.43:
+
+- A line is `NAME=value`. Blank lines, lines starting with `#`, spaces around the `=` and a leading `export` are all allowed.
+- A value in single quotes is taken as it is. A value in double quotes can span lines and has the escapes `\n`, `\"`, `\\`, `\$` and `\uXXXX`; any other backslash is kept. An unquoted value ends at the first `#`, and `\\`, `\$` and `\#` stand for the character after the backslash.
+- `$NAME`, `${NAME}` and `${NAME:-default}` are replaced outside single quotes, with a variable set above in the same file, else one in op-cache's environment, else nothing. The default is used only when the variable isn't set, and has no spaces. So `op://$APP_ENV/db/password` picks its vault from `APP_ENV`.
+- Nothing after a quoted value but a comment is allowed.
+
+A file that can't be read, isn't UTF-8, is over 1 MiB or has a mistake stops the command before anything is read. The error names the file, line and column, and never shows any of its text.
 
 The command isn't run if `op` can't read a secret, an `op://` value isn't valid UTF-8, or a secret contains a NUL byte, which no environment variable can hold. On Windows, a secret must also be valid UTF-8, since a variable's value there is text. The error names the variable, or is what `op` reported.
 

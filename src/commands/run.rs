@@ -6,25 +6,35 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 use super::{Error, resolve_references};
 use crate::cli::RunArgs;
 use crate::config::Config;
+use crate::dotenv;
 use crate::reference::{Reference, SCHEME};
 use crate::secret::Secret;
 
-/// The command `args` names, with each variable in op-cache's environment
-/// that holds a secret reference given the secret instead, read from the
-/// cache when it's there. Every other variable is passed on as it is. When
-/// the cache can't be used, `op` reads the secrets and the reason is reported
-/// as a warning. With no references, nothing is read and no daemon is
-/// started.
+/// The command `args` names, with each variable in its environment that
+/// holds a secret reference given the secret instead, read from the cache
+/// when it's there. The environment is op-cache's own, with the variables of
+/// the `--env-file`s set over it, as with `op run`. Every other variable is
+/// passed on as it is. When the cache can't be used, `op` reads the secrets
+/// and the reason is reported as a warning. With no references, nothing is
+/// read and no daemon is started.
 pub async fn run(config: Config, args: RunArgs) -> Result<Command, Error> {
-    let variables = Variables::find(env::vars_os()).map_err(Error::Variable)?;
+    let file_vars = load_env_files(&args.env_file).map_err(Error::EnvFile)?;
+    // A variable a file sets hides the environment's, and isn't looked at for
+    // a reference.
+    let environment =
+        env::vars_os().filter(|(name, _)| !file_vars.iter().any(|(set, _)| same_name(set, name)));
+    let variables =
+        Variables::find(environment.chain(file_vars.iter().cloned())).map_err(Error::Variable)?;
     let (program, program_args) = args.command.split_first().expect("clap requires a command");
     let mut command = Command::new(program);
     command.args(program_args);
+    command.envs(file_vars.iter().map(|(name, value)| (name, value)));
     if variables.references().is_empty() {
         return Ok(command);
     }
@@ -38,6 +48,34 @@ pub async fn run(config: Config, args: RunArgs) -> Result<Command, Error> {
     let replacements = variables.replacements(&secrets).map_err(Error::Variable)?;
     command.envs(replacements);
     Ok(command)
+}
+
+/// The variables the `--env-file`s at `paths` set. A name set by more than one
+/// file has the value from the last, as with `op run`. A file's `$NAME`s are
+/// expanded from op-cache's environment, not from the files before it.
+fn load_env_files(paths: &[PathBuf]) -> Result<Vec<(OsString, OsString)>, dotenv::LoadError> {
+    let mut vars: Vec<(OsString, OsString)> = Vec::new();
+    for path in paths {
+        let file = dotenv::load(path, |name| env::var(name).ok())?;
+        for (name, value) in file {
+            let (name, value) = (OsString::from(name), OsString::from(value));
+            match vars.iter_mut().find(|(set, _)| same_name(set, &name)) {
+                Some((_, old)) => *old = value,
+                None => vars.push((name, value)),
+            }
+        }
+    }
+    Ok(vars)
+}
+
+/// Whether `a` and `b` name the same variable, which on Windows doesn't
+/// depend on case.
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 /// The variables in an environment that hold secret references, and the
