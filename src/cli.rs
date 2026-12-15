@@ -29,6 +29,9 @@ pub enum Command {
     /// Run a command with each secret reference in its environment replaced
     /// by the secret
     Run(RunArgs),
+    /// Print a template with each secret reference in {{ }} replaced by the
+    /// secret
+    Inject(InjectArgs),
     /// Show whether the daemon is running, with its process ID and version
     Status,
     /// Show how many secrets are cached and how often reads found them
@@ -110,6 +113,43 @@ pub struct RunArgs {
     pub command: Vec<OsString>,
 }
 
+/// The template to fill in, and where to put the result.
+#[derive(Debug, Args)]
+pub struct InjectArgs {
+    /// The template file, which is read from stdin when it's left out
+    #[arg(short, long, value_name = "FILE")]
+    pub in_file: Option<PathBuf>,
+    /// The file to write, which is stdout when it's left out. An existing
+    /// file is only replaced with --force.
+    #[arg(short, long, value_name = "FILE")]
+    pub out_file: Option<PathBuf>,
+    /// Replace the output file if it exists
+    #[arg(short, long)]
+    pub force: bool,
+    /// The permissions of a new output file, in octal. Ignored on Windows
+    /// and without --out-file.
+    #[arg(long, value_name = "MODE", default_value = "0600", value_parser = parse_file_mode)]
+    pub file_mode: FileMode,
+    /// The account to read the secrets from, by sign-in address, ID or email
+    #[arg(long, value_parser = account_parser())]
+    pub account: Option<OsString>,
+    /// Read the secrets with op, without the cache or the daemon
+    #[arg(long)]
+    pub no_cache: bool,
+}
+
+/// The permissions of a file `inject` creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileMode(pub u32);
+
+/// The mode `text` gives in octal, such as `0600` or `640`.
+fn parse_file_mode(text: &str) -> Result<FileMode, String> {
+    match u32::from_str_radix(text, 8) {
+        Ok(mode) if mode <= 0o7777 => Ok(FileMode(mode)),
+        _ => Err("expected an octal mode such as 0600".to_owned()),
+    }
+}
+
 /// Parse an account name, which can't be empty and needn't be UTF-8.
 // A name that isn't UTF-8 is passed to op as it's given.
 fn account_parser() -> impl TypedValueParser<Value = OsString> {
@@ -185,7 +225,7 @@ mod tests {
     use clap::error::ErrorKind;
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, DaemonArgs, ReadArgs, RunArgs};
+    use super::{Cli, Command, DaemonArgs, FileMode, InjectArgs, ReadArgs, RunArgs};
     use crate::platform::ipc::Endpoint;
     use crate::testing::{REFERENCE, SOCKET, unusable_socket};
 
@@ -235,6 +275,14 @@ mod tests {
         }
     }
 
+    /// What `op-cache inject` makes of `args`.
+    fn parse_inject<S: Into<OsString> + Clone>(args: &[S]) -> Result<InjectArgs, clap::Error> {
+        match parse("inject", args)? {
+            Command::Inject(args) => Ok(args),
+            command => panic!("not inject: {command:?}"),
+        }
+    }
+
     /// `DAEMON_ARGS` without `name` and its value.
     fn without(name: &str) -> Vec<String> {
         DAEMON_ARGS
@@ -251,6 +299,29 @@ mod tests {
         let mut args = without(name);
         args.push(format!("{name}={value}"));
         args
+    }
+
+    #[test]
+    fn inject_takes_files_a_mode_and_flags() {
+        let args = parse_inject(&["-i", "in", "-o", "out", "-f", "--file-mode", "640"]).unwrap();
+        assert_eq!(args.in_file.as_deref(), Some(Path::new("in")));
+        assert_eq!(args.out_file.as_deref(), Some(Path::new("out")));
+        assert!(args.force);
+        assert_eq!(args.file_mode, FileMode(0o640));
+
+        let args = parse_inject::<&str>(&[]).unwrap();
+        assert_eq!(
+            (args.in_file, args.out_file, args.force),
+            (None, None, false)
+        );
+        assert_eq!(args.file_mode, FileMode(0o600));
+    }
+
+    #[test]
+    fn inject_refuses_a_mode_that_isnt_octal() {
+        for mode in ["", "rw", "9", "-1", "17777"] {
+            assert!(parse_inject(&["--file-mode", mode]).is_err(), "{mode:?}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! in op-cache's place, and exits as that program does.
 
 pub mod clear;
+pub mod inject;
 pub mod read;
 pub mod run;
 pub mod stats;
@@ -16,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use crate::client::session::{self, Session};
@@ -25,6 +27,7 @@ use crate::dotenv;
 use crate::platform::process;
 use crate::reference::Reference;
 use crate::secret::Secret;
+use crate::template;
 
 /// What a command says when no daemon is running.
 const NOT_RUNNING: &str = "daemon not running";
@@ -165,6 +168,20 @@ pub enum Error {
     Variable(run::VariableError),
     /// A `--env-file` couldn't be used.
     EnvFile(dotenv::LoadError),
+    /// The template couldn't be read.
+    TemplateRead {
+        /// The file, or `None` for stdin.
+        path: Option<PathBuf>,
+        error: io::Error,
+    },
+    /// The template is larger than `inject` takes.
+    TemplateTooLarge,
+    /// The template isn't one `inject` can fill in.
+    Template(template::ParseError),
+    /// The output file exists, and `--force` wasn't given.
+    OutputExists(PathBuf),
+    /// The output file couldn't be written.
+    OutputFile { path: PathBuf, error: io::Error },
     /// The program couldn't be started.
     Start {
         /// The program, as it was given.
@@ -194,6 +211,22 @@ impl fmt::Display for Error {
             Self::NotRunning => write!(f, "{NOT_RUNNING}"),
             Self::Variable(error) => write!(f, "{error}"),
             Self::EnvFile(error) => write!(f, "{error}"),
+            Self::TemplateRead { path, error } => match path {
+                Some(path) => write!(f, "can't read {}: {error}", path.display()),
+                None => write!(f, "can't read the template from stdin: {error}"),
+            },
+            Self::TemplateTooLarge => {
+                write!(f, "the template is larger than {} bytes", inject::MAX_LEN)
+            }
+            Self::Template(error) => write!(f, "the template: {error}"),
+            Self::OutputExists(path) => write!(
+                f,
+                "{} already exists; use --force to replace it",
+                path.display()
+            ),
+            Self::OutputFile { path, error } => {
+                write!(f, "can't write {}: {error}", path.display())
+            }
             Self::Start { program, error } => {
                 write!(f, "couldn't run {}: {error}", program.display())
             }

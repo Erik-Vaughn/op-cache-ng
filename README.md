@@ -6,7 +6,7 @@ A local caching proxy for the 1Password CLI. The command is `op-cache`.
 
 Every `op read` runs the 1Password CLI, which has to ask the 1Password app or service for the secret. Scripts that read the same secrets again and again, such as shell startup files and build steps, wait for that each time.
 
-`op-cache` keeps the secrets `op` read in a local daemon's memory for a while, 15 minutes by default, so reading one again doesn't run `op` at all. `op-cache read` and `op-cache run` stand in for `op read` and `op run`.
+`op-cache` keeps the secrets `op` read in a local daemon's memory for a while, 15 minutes by default, so reading one again doesn't run `op` at all. `op-cache read`, `op-cache run` and `op-cache inject` stand in for `op read`, `op run` and `op inject`.
 
 ## Installation
 
@@ -53,6 +53,9 @@ op-cache run ./my-app
 # Also set the variables in a .env file, with its references replaced too
 op-cache run --env-file .env ./my-app
 
+# Print a template with each {{ op://vault/item/field }} replaced by its secret
+op-cache inject -i config.tpl -o config.yml
+
 # Show whether the daemon is running, with its process ID and version
 op-cache status
 
@@ -94,6 +97,16 @@ The command isn't run if `op` can't read a secret, an `op://` value isn't valid 
 On Linux, the command replaces the `op-cache` process. Windows can't replace a process, so there `op-cache` waits for the command, leaves Ctrl+C and Ctrl+Break to it, and exits with its exit code. A command that can't be started is reported as an error.
 
 Unlike `op run`, `op-cache run` doesn't mask secrets in the command's output.
+
+### Filling in templates
+
+`op-cache inject` copies a template, from stdin or `-i FILE`, to stdout or `-o FILE`, with each `{{ op://vault/item/field }}` replaced by its secret, read through the cache. Spaces and tabs inside the braces are optional. A reference that comes more than once is read once, and the template can hold any bytes outside the braces. Nothing else is replaced: a bare `op://` in the text stays as it is, and a secret that looks like a template isn't expanded again.
+
+Anything inside `{{ }}` that isn't a reference starting with `op://`, and a `{{` with no `}}`, stops the command before anything is read. The error names the line and column of the `{{`, and never shows the template's text. A template with no references reads nothing and starts no daemon. If `op` can't read a secret, nothing is written: no output file is made and nothing goes to stdout.
+
+`-o FILE` doesn't replace a file that exists unless `-f`/`--force` is given: `op-cache inject` has no prompt, so it stops instead. A new file gets the permissions `--file-mode` gives, 0600 by default, which Windows ignores. A file that's replaced keeps the permissions it had. The secrets are in the output as they are, so delete it when you're done, and keep references in quotes where the format allows. `--account` and `--no-cache` work as for `read`.
+
+Unlike `op inject`, it doesn't take `--strict` or `--no-warning`, doesn't expand `$VARIABLE`s in a reference, and doesn't take quoted strings or escapes in `{{ }}`.
 
 ```bash
 export DATABASE_URL="op://Private/DB/url"

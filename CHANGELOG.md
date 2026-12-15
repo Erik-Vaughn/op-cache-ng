@@ -8,6 +8,8 @@
 - `run` takes `--env-file FILE`, as `op run` does, which sets the variables in a `.env` file for the command before the references are replaced. It can be given more than once.
 - `read` takes several references, printing the secrets in order with a newline between them, or what `--separator` gives. Nothing is printed if any of them can't be read.
 
+- `inject` fills in a template, from stdin or `-i FILE`, replacing each `{{ op://vault/item/field }}` with its secret, read through the cache, and writes it to stdout or `-o FILE`. It takes `--force`, `--file-mode`, `--account` and `--no-cache`. It doesn't take `op inject`'s `--strict`, `--no-warning`, `$VARIABLE`s in references, or quoted strings in `{{ }}`.
+
 ### Fixed
 
 - On Windows, the cache key now includes the contents of `op`'s config file, as on Linux, so signing in to another account no longer serves values cached under the previous one.
