@@ -302,13 +302,14 @@ mod tests {
     /// A reference whose value is never cached, since it names a variable.
     const UNCACHEABLE: &str = "op://$vault/item/field";
 
-    /// A fake `op` script that adds a line to the file `calls` beside it, so
-    /// a test can count how often it ran, and writes its arguments to stdout
-    /// on one line.
+    /// A fake `op` script that creates a file of its own in the directory
+    /// `calls` beside it, so a test can count how often it ran, and writes its
+    /// arguments to stdout on one line. Runs can overlap, and two of them
+    /// appending to one file can lose a line, so each makes a new file.
     #[cfg(unix)]
-    const COUNT_AND_ECHO: &str = "echo x >> \"$(dirname \"$0\")/calls\"\necho \"$@\"";
+    const COUNT_AND_ECHO: &str = "echo x > \"$(dirname \"$0\")/calls/$$\"\necho \"$@\"";
     #[cfg(windows)]
-    const COUNT_AND_ECHO: &str = "echo x>>\"%~dp0calls\"\r\necho %*";
+    const COUNT_AND_ECHO: &str = "echo x>\"%~dp0calls\\%RANDOM%-%RANDOM%-%RANDOM%\"\r\necho %*";
 
     /// What `COUNT_AND_ECHO` writes for `reference`.
     fn echoed(reference: &str) -> String {
@@ -336,6 +337,7 @@ mod tests {
         /// A test whose `op` runs `script`.
         fn new(script: &str) -> Self {
             let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir(temp.path().join("calls")).unwrap();
             let config = test_config(test_endpoint(temp.path()), fake_op(temp.path(), script));
             Self { config, temp }
         }
@@ -354,8 +356,9 @@ mod tests {
 
         /// How many times `op` has run.
         fn calls(&self) -> usize {
-            std::fs::read_to_string(self.temp.path().join("calls"))
-                .map_or(0, |calls| calls.lines().count())
+            std::fs::read_dir(self.temp.path().join("calls"))
+                .unwrap()
+                .count()
         }
 
         /// Run the daemon's server at the endpoint while `client` runs, and
