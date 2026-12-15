@@ -104,14 +104,16 @@ async fn require_daemon(config: &Config) -> Result<Session, Error> {
 
 /// Return the secret for each of `references`, in the same order, from the
 /// cache when it's there. When the cache can't be used, the reason is
-/// reported as a warning.
+/// reported as a warning. With `use_cache` false, `op` reads every value, and
+/// no daemon is contacted or started.
 async fn resolve_references(
     config: &Config,
     references: &[Reference],
     account: Option<&OsStr>,
+    use_cache: bool,
 ) -> Result<Vec<Secret>, Error> {
     let exe = env::current_exe().map_err(Error::Exe)?;
-    let resolved = resolve::resolve(&exe, config, references, account)
+    let resolved = resolve::resolve(&exe, config, references, account, use_cache)
         .await
         .map_err(Error::Resolve)?;
     if let Some(warning) = &resolved.warning {

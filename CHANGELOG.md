@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `read` and `run` take `--no-cache`, which has `op` read every secret without looking in the cache, storing in it or contacting the daemon.
+
 ## 0.1.0
 
 The first release of op-cache-ng, a rewrite of op-cache with the same commands: `read`, `run`, `status`, `stats`, `clear` and `stop`. The command is still `op-cache`. Before installing it, follow [Upgrading from op-cache 0.x](README.md#upgrading-from-op-cache-0x).

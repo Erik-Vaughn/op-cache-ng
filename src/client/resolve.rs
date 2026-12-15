@@ -44,6 +44,9 @@ pub struct Resolved {
 /// `op` fails, the values it read are still stored, so they needn't be read
 /// again, and the error of the first failed reference is returned.
 ///
+/// With `use_cache` false, no value is looked up or stored: `op` reads every
+/// value, and no session is opened and no daemon is started.
+///
 /// The session stays open while `op` runs, which is fine because the daemon
 /// doesn't close idle connections. This may start the daemon, so as with
 /// [`launch::open`], don't start another process while it runs.
@@ -52,8 +55,13 @@ pub async fn resolve(
     config: &Config,
     references: &[Reference],
     account: Option<&OsStr>,
+    use_cache: bool,
 ) -> Result<Resolved, Error> {
-    let keys = keys(references, account);
+    let keys = if use_cache {
+        keys(references, account)
+    } else {
+        vec![None; references.len()]
+    };
     let misses = || references.iter().map(|_| None).collect();
     let (session, cached, mut warning) = if keys.iter().all(Option::is_none) {
         (None, misses(), None)
@@ -341,7 +349,7 @@ mod tests {
                 .map(|text| Reference::parse(text).unwrap())
                 .collect();
             let missing = self.temp.path().join("missing");
-            resolve(&missing, &self.config, &references, None).await
+            resolve(&missing, &self.config, &references, None, true).await
         }
 
         /// How many times `op` has run.
@@ -422,6 +430,32 @@ mod tests {
         let resolved = within(test.read(&[])).await.unwrap();
         assert!(resolved.secrets.is_empty());
         assert!(resolved.warning.is_none(), "{:?}", resolved.warning);
+    }
+
+    /// A daemon is serving and has the value, yet it isn't asked for it, and
+    /// isn't given the value `op` reads.
+    #[tokio::test]
+    async fn without_the_cache_op_reads_every_value_and_no_session_opens() {
+        let test = Test::new(COUNT_AND_ECHO);
+
+        let stats = test
+            .serve(async {
+                test.read(&[FIRST]).await.unwrap();
+                let references = [Reference::parse(FIRST).unwrap()];
+                let missing = test.temp.path().join("missing");
+                for _ in 0..2 {
+                    let resolved = resolve(&missing, &test.config, &references, None, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(values(&resolved), [echoed(FIRST)]);
+                    assert!(resolved.warning.is_none(), "{:?}", resolved.warning);
+                }
+                test.stats_and_stop().await
+            })
+            .await;
+
+        assert_eq!(test.calls(), 3);
+        assert_eq!((stats.entries, stats.hits, stats.misses), (1, 0, 1));
     }
 
     /// The daemon closes the connection on the handshake in the first case,

@@ -38,6 +38,9 @@ op-cache read op://vault/item/field
 # Read it from a given account, by sign-in address, ID or email
 op-cache read --account my.1password.com op://vault/item/field
 
+# Read it with op, without the cache or the daemon, as after the secret changed
+op-cache read --no-cache op://vault/item/field
+
 # Run a command with each secret reference in its environment replaced by the secret
 op-cache run ./my-app
 
@@ -55,6 +58,8 @@ op-cache stop
 ```
 
 `read` and `run` start the daemon when they need it. `status`, `stats`, `clear` and `stop` never do: when no daemon is running, they print `daemon not running`.
+
+`--no-cache`, for `read` and `run`, has `op` read every secret and neither looks in the cache nor stores what `op` read: no daemon is contacted or started. A secret already cached stays there until it expires or `op-cache clear` drops it, so after changing a secret, `op-cache clear` makes the next read without `--no-cache` read it again.
 
 `read` prints the secret's exact bytes and nothing after them, like `op read --no-newline`. If you need a trailing newline, use `op-cache read op://vault/item/field && echo`.
 

@@ -52,6 +52,9 @@ pub struct ReadArgs {
     /// The account to read it from, by sign-in address, ID or email
     #[arg(long, value_parser = account_parser())]
     pub account: Option<OsString>,
+    /// Read the secret with op, without the cache or the daemon
+    #[arg(long)]
+    pub no_cache: bool,
 }
 
 /// The command to run, and the account to read its secrets from.
@@ -60,6 +63,9 @@ pub struct RunArgs {
     /// The account to read the secrets from, by sign-in address, ID or email
     #[arg(long, value_parser = account_parser())]
     pub account: Option<OsString>,
+    /// Read the secrets with op, without the cache or the daemon
+    #[arg(long)]
+    pub no_cache: bool,
     /// The command to run, followed by its arguments
     // Everything from the program on is the command's, options included, so
     // no `--` is needed before it.
@@ -309,6 +315,22 @@ mod tests {
             error.to_string().contains(r#"must start with "op://""#),
             "{error}"
         );
+    }
+
+    #[test]
+    fn no_cache_is_off_unless_asked_for() {
+        assert!(!parse_read(&[REFERENCE]).unwrap().no_cache);
+        assert!(parse_read(&[REFERENCE, "--no-cache"]).unwrap().no_cache);
+        assert!(!parse_run(&["env"]).unwrap().no_cache);
+        assert!(parse_run(&["--no-cache", "env"]).unwrap().no_cache);
+    }
+
+    #[test]
+    fn no_cache_after_the_program_is_the_commands() {
+        let args = parse_run(&["env", "--no-cache"]).unwrap();
+
+        assert!(!args.no_cache);
+        assert_eq!(args.command, ["env", "--no-cache"]);
     }
 
     #[test]
