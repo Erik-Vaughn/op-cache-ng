@@ -2,6 +2,7 @@
 
 use super::{Error, print, resolve_references};
 use crate::cli::ReadArgs;
+use crate::client::resolve::Cache;
 use crate::config::Config;
 
 /// What goes between secrets unless `--separator` says otherwise.
@@ -18,7 +19,7 @@ pub async fn run(config: Config, args: ReadArgs) -> Result<(), Error> {
         &config,
         &args.references,
         args.account.as_deref(),
-        !args.no_cache,
+        Cache::from_flags(args.no_cache, args.refresh),
     )
     .await?;
     let separator = args

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::{Error, print, resolve_references};
 use crate::cli::{FileMode, InjectArgs};
+use crate::client::resolve::Cache;
 use crate::config::Config;
 use crate::template::Template;
 
@@ -37,7 +38,7 @@ pub async fn run(config: Config, args: InjectArgs) -> Result<(), Error> {
             &config,
             template.references(),
             args.account.as_deref(),
-            !args.no_cache,
+            Cache::from_flags(args.no_cache, args.refresh),
         )
         .await?
     };

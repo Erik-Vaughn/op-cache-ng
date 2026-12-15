@@ -11,6 +11,7 @@ use std::process::Command;
 
 use super::{Error, resolve_references};
 use crate::cli::RunArgs;
+use crate::client::resolve::Cache;
 use crate::config::Config;
 use crate::dotenv;
 use crate::reference::{Reference, SCHEME};
@@ -42,7 +43,7 @@ pub async fn run(config: Config, args: RunArgs) -> Result<Command, Error> {
         &config,
         variables.references(),
         args.account.as_deref(),
-        !args.no_cache,
+        Cache::from_flags(args.no_cache, args.refresh),
     )
     .await?;
     let replacements = variables.replacements(&secrets).map_err(Error::Variable)?;

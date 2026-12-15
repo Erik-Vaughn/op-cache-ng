@@ -73,6 +73,8 @@ op-cache stop
 
 `--no-cache`, for `read` and `run`, has `op` read every secret and neither looks in the cache nor stores what `op` read: no daemon is contacted or started. A secret already cached stays there until it expires or `op-cache clear` drops it, so after changing a secret, `op-cache clear` makes the next read without `--no-cache` read it again.
 
+`--refresh`, for `read`, `run` and `inject`, has `op` read every secret without looking in the cache, and stores what it read in place of the cached value. Use it after changing a secret to update just the secrets you name, where `op-cache clear` drops all of them. It uses the daemon, so it can't be combined with `--no-cache`.
+
 `read` prints the secret's exact bytes and nothing after them, like `op read --no-newline`. If you need a trailing newline, use `op-cache read op://vault/item/field && echo`.
 
 `read` takes any number of references. It looks them all up in one request to the daemon, runs `op` for the ones it doesn't have, up to four at a time, and prints the secrets in the order given, with a newline between them and none after the last. `--separator TEXT` replaces the newline, and `\n`, `\r`, `\t`, `\0` and `\\` in it stand for a newline, a carriage return, a tab, a NUL and a backslash. A separator is added only between secrets, so a single reference is printed as it is. A secret can hold any bytes, newlines included, so use `\0` when a script has to split the output safely. `--account` and `--no-cache` apply to every reference. If `op` can't read one of them, `read` prints no secret at all and reports the first failure in the order given, so a script never takes partial output for all of it. The secrets that were read are still cached.
