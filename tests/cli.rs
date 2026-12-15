@@ -5,7 +5,7 @@
 mod script;
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(any(windows, target_os = "linux"))]
 use std::io;
@@ -318,6 +318,11 @@ fn finish(mut command: Command, args: &[&str]) -> Output {
         )
     });
     output.unwrap()
+}
+
+/// `stdout`'s lines, without their line endings.
+fn lines(stdout: &[u8]) -> Vec<&str> {
+    std::str::from_utf8(stdout).unwrap().lines().collect()
 }
 
 /// Check that `stderr` is the one-line warning that a read couldn't use the
@@ -791,4 +796,270 @@ fn config_that_cant_be_used_is_reported_on_one_line() {
     assert_eq!(output.stdout, b"");
     assert_one_line(output.stderr, &format!("op-cache: {}: ", config.display()));
     assert_eq!(sandbox.op_calls(), 0);
+}
+
+#[test]
+fn run_gives_the_command_its_secrets_and_caches_them() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+    let vars = [
+        ("OPC_A", REFERENCE),
+        ("OPC_B", REFERENCE),
+        ("OPC_PLAIN", "see op://vault/item/field"),
+    ];
+
+    for _ in 0..2 {
+        let output = sandbox.run_with(&["run", &show], &vars);
+        assert!(output.status.success(), "{output:?}");
+        // A run that couldn't use the cache would warn here.
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert_eq!(
+            lines(&output.stdout),
+            [
+                format!("OPC_A={SECRET}"),
+                format!("OPC_B={SECRET}"),
+                "OPC_PLAIN=see op://vault/item/field".to_owned(),
+            ]
+        );
+    }
+    // Both variables hold the same reference, so it's read once, and then
+    // it's in the cache.
+    assert_eq!(sandbox.op_calls(), 1);
+}
+
+#[test]
+fn run_passes_the_commands_arguments_as_they_are() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+
+    let output = sandbox.run_with(
+        &[
+            "run",
+            "--account",
+            "team",
+            &show,
+            "--account",
+            "two words",
+            "-x",
+        ],
+        &[("OPC_A", REFERENCE)],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(
+        lines(&output.stdout),
+        [
+            "arg --account".to_owned(),
+            "arg two words".to_owned(),
+            "arg -x".to_owned(),
+            format!("OPC_A={SECRET}"),
+            "OPC_B=".to_owned(),
+            "OPC_PLAIN=".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn run_exits_as_the_command_does() {
+    let sandbox = Sandbox::new();
+    #[cfg(unix)]
+    let args = ["run", "sh", "-c", "exit 7"];
+    #[cfg(windows)]
+    let args = ["run", "cmd", "/C", "exit", "7"];
+
+    let output = sandbox.run(&args);
+
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+#[test]
+fn run_with_no_references_reads_nothing() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+
+    let output = sandbox.run_with(&["run", &show], &[("OPC_PLAIN", "plain")]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(
+        lines(&output.stdout),
+        ["OPC_A=", "OPC_B=", "OPC_PLAIN=plain"]
+    );
+    assert_eq!(sandbox.op_calls(), 0);
+    sandbox.assert_no_daemon("");
+}
+
+#[test]
+fn run_has_op_read_a_value_thats_never_cached_each_time() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+
+    for _ in 0..2 {
+        let output = sandbox.run_with(&["run", &show], &[("OPC_A", OTP_REFERENCE)]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert_eq!(lines(&output.stdout)[0], format!("OPC_A={SECRET}"));
+    }
+
+    assert_eq!(sandbox.op_calls(), 2);
+    sandbox.assert_no_daemon("");
+}
+
+#[test]
+fn run_falls_back_to_op_when_the_cache_cant_be_used() {
+    let sandbox = Sandbox::new();
+    sandbox.block_daemon();
+    let show = sandbox.show();
+
+    let output = sandbox.run_with(&["run", &show], &[("OPC_A", REFERENCE)]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_fell_back(output.stderr);
+    assert_eq!(lines(&output.stdout)[0], format!("OPC_A={SECRET}"));
+    assert_eq!(sandbox.op_calls(), 1);
+}
+
+#[test]
+fn run_stops_when_op_fails() {
+    let sandbox = Sandbox::with_op(&failing_op());
+    let show = sandbox.show();
+
+    let output = sandbox.run_with(&["run", &show], &[("OPC_A", REFERENCE)]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    // The command never ran.
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "op-cache: [ERROR] no such item\n"
+    );
+}
+
+#[test]
+fn program_that_cant_be_started_is_reported() {
+    let sandbox = Sandbox::new();
+    let missing = sandbox.dir.path().join("no-such-program");
+    let missing = missing.to_str().unwrap();
+
+    let output = sandbox.run(&["run", missing]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_one_line(
+        output.stderr,
+        &format!("op-cache: couldn't run {missing}: "),
+    );
+}
+
+#[test]
+fn reference_that_isnt_utf8_is_refused() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+    // A lone surrogate on Windows, where a value is UTF-16, and a byte that
+    // can't start a character on Unix.
+    #[cfg(windows)]
+    let reference = {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = REFERENCE.encode_utf16().collect();
+        wide.push(0xD800);
+        OsString::from_wide(&wide)
+    };
+    #[cfg(unix)]
+    let reference = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = REFERENCE.as_bytes().to_vec();
+        bytes.push(0xFF);
+        OsString::from_vec(bytes)
+    };
+
+    let output = sandbox.run_with(&["run", &show], &[("OPC_A", &reference)]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "op-cache: OPC_A holds a secret reference that isn't valid UTF-8\n"
+    );
+    assert_eq!(sandbox.op_calls(), 0);
+}
+
+#[test]
+fn secret_a_variable_cant_hold_is_refused() {
+    let cases: &[(&[u8], &str)] = &[
+        (
+            b"hunter\0two",
+            "contains a NUL byte, which an environment variable can't hold",
+        ),
+        #[cfg(windows)]
+        (
+            b"caf\xe9",
+            "isn't valid UTF-8, which an environment variable on Windows has to be",
+        ),
+    ];
+
+    for (secret, problem) in cases {
+        // A sandbox each, so the second secret isn't the first from the
+        // cache.
+        let sandbox = Sandbox::with_op(&file_op());
+        sandbox.set_secret(secret);
+        let show = sandbox.show();
+
+        let output = sandbox.run_with(&["run", &show], &[("OPC_A", REFERENCE)]);
+
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.stdout, b"", "{problem}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("op-cache: the secret for OPC_A {problem}\n")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_passes_bytes_that_arent_utf8_through_on_unix() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let sandbox = Sandbox::with_op(&file_op());
+    sandbox.set_secret(b"caf\xe9\xff");
+    let show = sandbox.show();
+
+    let output = sandbox.run_with(
+        &["run", &show],
+        &[
+            ("OPC_A", OsStr::new(REFERENCE)),
+            ("OPC_PLAIN", OsStr::from_bytes(b"\xffplain")),
+        ],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(
+        output.stdout,
+        b"OPC_A=caf\xe9\xff\nOPC_B=\nOPC_PLAIN=\xffplain\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_leaves_the_command_no_child_process() {
+    // `run` starts the daemon's launcher and op, then becomes the command.
+    // Either one it didn't wait for would stay the command's child, defunct
+    // once it exits, for as long as the command runs. The shell lists its
+    // children with builtins only, so it starts none of its own.
+    let script = r#"children=/proc/$$/task/$$/children
+[ -r "$children" ] || exit 3
+read -r pids < "$children"
+printf 'children=[%s]\n' "$pids""#;
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run_with(&["run", "sh", "-c", script], &[("OPC_A", REFERENCE)]);
+
+    assert!(output.status.success(), "{output:?}");
+    // A run that couldn't use the cache would warn here, so the daemon was
+    // started.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(lines(&output.stdout), ["children=[]"]);
+    assert_eq!(sandbox.op_calls(), 1);
 }
