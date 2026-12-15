@@ -20,6 +20,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+use crate::client::resolve::Cache;
 use crate::client::session::{self, Session};
 use crate::client::{launch, resolve};
 use crate::config::{self, Config};
@@ -108,16 +109,17 @@ async fn require_daemon(config: &Config) -> Result<Session, Error> {
 
 /// Return the secret for each of `references`, in the same order, from the
 /// cache when it's there. When the cache can't be used, the reason is
-/// reported as a warning. With `use_cache` false, `op` reads every value, and
-/// no daemon is contacted or started.
+/// reported as a warning. With [`Cache::Refresh`], `op` reads every value and
+/// the cache keeps the new ones. With [`Cache::Bypass`], `op` reads every
+/// value, and no daemon is contacted or started.
 async fn resolve_references(
     config: &Config,
     references: &[Reference],
     account: Option<&OsStr>,
-    use_cache: bool,
+    cache: Cache,
 ) -> Result<Vec<Secret>, Error> {
     let exe = env::current_exe().map_err(Error::Exe)?;
-    let resolved = resolve::resolve(&exe, config, references, account, use_cache)
+    let resolved = resolve::resolve(&exe, config, references, account, cache)
         .await
         .map_err(Error::Resolve)?;
     if let Some(warning) = &resolved.warning {

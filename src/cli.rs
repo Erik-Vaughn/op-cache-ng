@@ -58,6 +58,10 @@ pub struct ReadArgs {
     /// Read the secrets with op, without the cache or the daemon
     #[arg(long)]
     pub no_cache: bool,
+    /// Read the secrets with op, and keep them in the cache in place of what
+    /// it had
+    #[arg(long, conflicts_with = "no_cache")]
+    pub refresh: bool,
     /// What to print between several secrets, where \n, \r, \t, \0 and \\
     /// stand for a newline, a carriage return, a tab, a NUL and a backslash.
     /// The default is a newline. One secret is printed as it is.
@@ -102,6 +106,10 @@ pub struct RunArgs {
     /// Read the secrets with op, without the cache or the daemon
     #[arg(long)]
     pub no_cache: bool,
+    /// Read the secrets with op, and keep them in the cache in place of what
+    /// it had
+    #[arg(long, conflicts_with = "no_cache")]
+    pub refresh: bool,
     /// A .env file whose variables are set for the command, with secret
     /// references replaced. Later files win, and all win over the environment.
     #[arg(long, value_name = "FILE")]
@@ -136,6 +144,10 @@ pub struct InjectArgs {
     /// Read the secrets with op, without the cache or the daemon
     #[arg(long)]
     pub no_cache: bool,
+    /// Read the secrets with op, and keep them in the cache in place of what
+    /// it had
+    #[arg(long, conflicts_with = "no_cache")]
+    pub refresh: bool,
 }
 
 /// The permissions of a file `inject` creates.
@@ -460,6 +472,15 @@ mod tests {
         assert!(parse_read(&[REFERENCE, "--no-cache"]).unwrap().no_cache);
         assert!(!parse_run(&["env"]).unwrap().no_cache);
         assert!(parse_run(&["--no-cache", "env"]).unwrap().no_cache);
+    }
+
+    #[test]
+    fn refresh_is_off_unless_asked_for_and_excludes_no_cache() {
+        assert!(!parse_read(&[REFERENCE]).unwrap().refresh);
+        assert!(parse_read(&[REFERENCE, "--refresh"]).unwrap().refresh);
+        assert!(parse_run(&["--refresh", "env"]).unwrap().refresh);
+        assert!(parse_read(&[REFERENCE, "--refresh", "--no-cache"]).is_err());
+        assert!(parse_run(&["--refresh", "--no-cache", "env"]).is_err());
     }
 
     #[test]

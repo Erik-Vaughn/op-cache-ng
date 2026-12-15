@@ -560,6 +560,36 @@ fn read_with_no_cache_ignores_and_leaves_what_is_cached() {
 }
 
 #[test]
+fn read_with_refresh_has_op_read_again_and_caches_the_new_value() {
+    let sandbox = Sandbox::with_op(&file_op());
+    sandbox.set_secret(b"old");
+    assert_eq!(sandbox.run(&["read", REFERENCE]).stdout, b"old");
+    sandbox.set_secret(b"new");
+    assert_eq!(sandbox.run(&["read", REFERENCE]).stdout, b"old");
+
+    let refreshed = sandbox.run(&["read", "--refresh", REFERENCE]);
+    let cached = sandbox.run(&["read", REFERENCE]);
+
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    assert_eq!(refreshed.stdout, b"new");
+    assert_eq!(String::from_utf8_lossy(&refreshed.stderr), "");
+    assert_eq!(cached.stdout, b"new");
+    let stats = sandbox.stdout(&["stats"]);
+    assert!(stats.contains('1'), "{stats}");
+}
+
+#[test]
+fn refresh_and_no_cache_are_refused_together() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["read", "--refresh", "--no-cache", REFERENCE]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert_eq!(sandbox.op_calls(), 0);
+}
+
+#[test]
 fn read_falls_back_to_op_when_the_cache_cant_be_used() {
     let sandbox = Sandbox::new();
     sandbox.block_daemon();

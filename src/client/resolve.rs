@@ -44,8 +44,10 @@ pub struct Resolved {
 /// `op` fails, the values it read are still stored, so they needn't be read
 /// again, and the error of the first failed reference is returned.
 ///
-/// With `use_cache` false, no value is looked up or stored: `op` reads every
-/// value, and no session is opened and no daemon is started.
+/// With [`Cache::Refresh`], no value is looked up: `op` reads every value, and
+/// what it read replaces what the cache had. With [`Cache::Bypass`], no value
+/// is looked up or stored: `op` reads every value, and no session is opened
+/// and no daemon is started.
 ///
 /// The session stays open while `op` runs, which is fine because the daemon
 /// doesn't close idle connections. This may start the daemon, so as with
@@ -55,18 +57,17 @@ pub async fn resolve(
     config: &Config,
     references: &[Reference],
     account: Option<&OsStr>,
-    use_cache: bool,
+    cache: Cache,
 ) -> Result<Resolved, Error> {
-    let keys = if use_cache {
-        keys(references, account)
-    } else {
-        vec![None; references.len()]
+    let keys = match cache {
+        Cache::Use | Cache::Refresh => keys(references, account),
+        Cache::Bypass => vec![None; references.len()],
     };
     let misses = || references.iter().map(|_| None).collect();
     let (session, cached, mut warning) = if keys.iter().all(Option::is_none) {
         (None, misses(), None)
     } else {
-        match look_up(exe, config, &keys).await {
+        match look_up(exe, config, &keys, cache == Cache::Refresh).await {
             Ok((session, cached)) => (Some(session), cached, None),
             Err(error) => (None, misses(), Some(fall_back(error)?)),
         }
@@ -108,6 +109,31 @@ pub async fn resolve(
             secrets: secrets.into_iter().flatten().collect(),
             warning,
         }),
+    }
+}
+
+/// How a read uses the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cache {
+    /// Take cached values, and store what `op` reads.
+    Use,
+    /// Have `op` read every value, and store what it read over what's cached.
+    Refresh,
+    /// Have `op` read every value, without the cache or the daemon.
+    Bypass,
+}
+
+impl Cache {
+    /// The mode for the `--no-cache` and `--refresh` flags, which a command
+    /// doesn't accept together.
+    pub fn from_flags(no_cache: bool, refresh: bool) -> Self {
+        if no_cache {
+            Self::Bypass
+        } else if refresh {
+            Self::Refresh
+        } else {
+            Self::Use
+        }
     }
 }
 
@@ -175,13 +201,18 @@ fn keys(references: &[Reference], account: Option<&OsStr>) -> Vec<Option<Key>> {
 /// Open a session with the daemon, as [`launch::open`] does, starting one if
 /// none is listening, and look up every key there is in one request. Return the
 /// session and, for each of `keys`, the cached value, or `None` when the
-/// cache has none or there's no key.
+/// cache has none or there's no key. With `refresh`, nothing is looked up, so
+/// every value is `None`.
 async fn look_up(
     exe: &Path,
     config: &Config,
     keys: &[Option<Key>],
+    refresh: bool,
 ) -> Result<(Session, Vec<Option<Secret>>), launch::Error> {
     let mut session = launch::open(exe, config).await?;
+    if refresh {
+        return Ok((session, keys.iter().map(|_| None).collect()));
+    }
     let present: Vec<Key> = keys.iter().flatten().copied().collect();
     let mut found = session
         .lookup(&present)
@@ -285,7 +316,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Error, Resolved, Warning, fall_back, resolve};
+    use super::{Cache, Error, Resolved, Warning, fall_back, resolve};
     use crate::client::launch;
     use crate::client::session::{self, Session};
     use crate::config::Config;
@@ -354,7 +385,7 @@ mod tests {
                 .map(|text| Reference::parse(text).unwrap())
                 .collect();
             let missing = self.temp.path().join("missing");
-            resolve(&missing, &self.config, &references, None, true).await
+            resolve(&missing, &self.config, &references, None, Cache::Use).await
         }
 
         /// How many times `op` has run.
@@ -450,9 +481,10 @@ mod tests {
                 let references = [Reference::parse(FIRST).unwrap()];
                 let missing = test.temp.path().join("missing");
                 for _ in 0..2 {
-                    let resolved = resolve(&missing, &test.config, &references, None, false)
-                        .await
-                        .unwrap();
+                    let resolved =
+                        resolve(&missing, &test.config, &references, None, Cache::Bypass)
+                            .await
+                            .unwrap();
                     assert_eq!(values(&resolved), [echoed(FIRST)]);
                     assert!(resolved.warning.is_none(), "{:?}", resolved.warning);
                 }
