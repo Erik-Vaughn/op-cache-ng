@@ -196,7 +196,7 @@ The daemon never sees a reference or a token, only 32-byte keys. The client make
    5. `OP_SESSION`
    6. `OP_BIOMETRIC_UNLOCK_ENABLED`
    7. `OP_CONFIG_DIR`
-   8. The contents of `op`'s config file, on Linux only
+   8. The contents of `op`'s config file
 3. The number of `OP_SESSION_*` variables as a `u64` big-endian, then each name, sorted, as a `u64` big-endian length followed by the name. The tokens are left out, so signing in again to the same account keeps the cache
 
 An empty variable counts as unset. A value that isn't valid UTF-8 is hashed as its bytes on Linux, and in the encoding Rust's `OsStr` uses on Windows. On Windows, variable names match whatever their case. A reference that's never cached, such as a one-time password, gets no key, so it's never sent.
