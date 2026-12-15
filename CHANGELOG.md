@@ -6,6 +6,7 @@
 
 - `read` and `run` take `--no-cache`, which has `op` read every secret without looking in the cache, storing in it or contacting the daemon.
 - `run` takes `--env-file FILE`, as `op run` does, which sets the variables in a `.env` file for the command before the references are replaced. It can be given more than once.
+- `read` takes several references, printing the secrets in order with a newline between them, or what `--separator` gives. Nothing is printed if any of them can't be read.
 
 ### Fixed
 

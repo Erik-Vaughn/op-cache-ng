@@ -43,18 +43,51 @@ pub enum Command {
     Daemon(DaemonArgs),
 }
 
-/// The secret to read.
+/// The secrets to read.
 #[derive(Debug, Args)]
 pub struct ReadArgs {
-    /// The secret reference, such as op://vault/item/field
-    #[arg(value_parser = Reference::parse)]
-    pub reference: Reference,
+    /// The secret references, such as op://vault/item/field
+    #[arg(required = true, value_parser = Reference::parse)]
+    pub references: Vec<Reference>,
     /// The account to read it from, by sign-in address, ID or email
     #[arg(long, value_parser = account_parser())]
     pub account: Option<OsString>,
-    /// Read the secret with op, without the cache or the daemon
+    /// Read the secrets with op, without the cache or the daemon
     #[arg(long)]
     pub no_cache: bool,
+    /// What to print between several secrets, where \n, \r, \t, \0 and \\
+    /// stand for a newline, a carriage return, a tab, a NUL and a backslash.
+    /// The default is a newline. One secret is printed as it is.
+    #[arg(long, value_name = "TEXT", value_parser = parse_separator)]
+    pub separator: Option<Separator>,
+}
+
+/// What `read` prints between secrets. It's a type of its own because clap
+/// takes a `Vec` to be several values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Separator(pub Vec<u8>);
+
+/// The separator `text` stands for, with its backslash escapes replaced.
+fn parse_separator(text: &str) -> Result<Separator, String> {
+    let mut bytes = Vec::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buffer = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+            continue;
+        }
+        bytes.push(match chars.next() {
+            Some('n') => b'\n',
+            Some('r') => b'\r',
+            Some('t') => b'\t',
+            Some('0') => 0,
+            Some('\\') => b'\\',
+            Some(other) => return Err(format!("\\{other} isn't an escape")),
+            None => return Err("a backslash must be followed by n, r, t, 0 or \\".to_owned()),
+        });
+    }
+    Ok(Separator(bytes))
 }
 
 /// The command to run, and the account to read its secrets from.
@@ -303,11 +336,40 @@ mod tests {
     #[test]
     fn reference_and_account_are_read() {
         let args = parse_read(&[REFERENCE, "--account", "team"]).unwrap();
-        assert_eq!(args.reference.as_str(), REFERENCE);
+        assert_eq!(args.references.len(), 1);
+        assert_eq!(args.references[0].as_str(), REFERENCE);
         assert_eq!(args.account, Some("team".into()));
 
         let args = parse_read(&[REFERENCE]).unwrap();
         assert_eq!(args.account, None);
+    }
+
+    #[test]
+    fn several_references_are_read_in_order() {
+        let other = "op://vault/item/other";
+        let args = parse_read(&[REFERENCE, "--no-cache", other]).unwrap();
+
+        let texts: Vec<&str> = args.references.iter().map(|r| r.as_str()).collect();
+        assert_eq!(texts, [REFERENCE, other]);
+    }
+
+    #[test]
+    fn read_needs_a_reference() {
+        let error = parse_read::<&str>(&[]).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{error}");
+    }
+
+    #[test]
+    fn separator_escapes_are_replaced() {
+        let args = parse_read(&[REFERENCE, "--separator", r"\0, \n\t\r\\é"]).unwrap();
+        assert_eq!(args.separator.unwrap().0, "\0, \n\t\r\\é".as_bytes());
+
+        assert_eq!(parse_read(&[REFERENCE]).unwrap().separator, None);
+        for bad in [r"\x", r"a\"] {
+            let error = parse_read(&[REFERENCE, "--separator", bad]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+        }
     }
 
     #[test]
