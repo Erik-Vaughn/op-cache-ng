@@ -1,5 +1,4 @@
-// `cli`, `client`, `config`, `identity`, `key`, `op`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
-#[allow(dead_code)]
+// `client`, `config`, `identity`, `key`, `op`, `platform`, `protocol`, `reference`, `secret` and `testing` have no callers until later modules use them.
 mod cli;
 #[allow(dead_code)]
 mod client;
