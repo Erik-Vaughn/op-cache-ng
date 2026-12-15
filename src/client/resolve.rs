@@ -302,14 +302,17 @@ mod tests {
     /// A reference whose value is never cached, since it names a variable.
     const UNCACHEABLE: &str = "op://$vault/item/field";
 
-    /// A fake `op` script that creates a file of its own in the directory
+    /// A fake `op` script that creates an entry of its own in the directory
     /// `calls` beside it, so a test can count how often it ran, and writes its
     /// arguments to stdout on one line. Runs can overlap, and two of them
-    /// appending to one file can lose a line, so each makes a new file.
+    /// appending to one file can lose a line. On Unix the entry is a file named
+    /// by the process id. On Windows it's a directory named by the first free
+    /// number, because `mkdir` fails if another run took the name, and
+    /// `%RANDOM%` repeats between processes started in the same second.
     #[cfg(unix)]
     const COUNT_AND_ECHO: &str = "echo x > \"$(dirname \"$0\")/calls/$$\"\necho \"$@\"";
     #[cfg(windows)]
-    const COUNT_AND_ECHO: &str = "echo x>\"%~dp0calls\\%RANDOM%-%RANDOM%-%RANDOM%\"\r\necho %*";
+    const COUNT_AND_ECHO: &str = "set n=0\r\n:claim\r\nset /a n+=1\r\nif %n% GTR 1000 exit /b 1\r\nmkdir \"%~dp0calls\\%n%\" 2>nul || goto claim\r\necho %*";
 
     /// What `COUNT_AND_ECHO` writes for `reference`.
     fn echoed(reference: &str) -> String {
