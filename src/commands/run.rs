@@ -28,8 +28,13 @@ pub async fn run(config: Config, args: RunArgs) -> Result<Command, Error> {
     if variables.references().is_empty() {
         return Ok(command);
     }
-    let secrets =
-        resolve_references(&config, variables.references(), args.account.as_deref()).await?;
+    let secrets = resolve_references(
+        &config,
+        variables.references(),
+        args.account.as_deref(),
+        !args.no_cache,
+    )
+    .await?;
     let replacements = variables.replacements(&secrets).map_err(Error::Variable)?;
     command.envs(replacements);
     Ok(command)

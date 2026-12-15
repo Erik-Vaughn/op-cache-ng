@@ -11,7 +11,8 @@ use crate::config::Config;
 /// reads the secret and the reason is reported as a warning.
 pub async fn run(config: Config, args: ReadArgs) -> Result<(), Error> {
     let references = slice::from_ref(&args.reference);
-    let secrets = resolve_references(&config, references, args.account.as_deref()).await?;
+    let secrets =
+        resolve_references(&config, references, args.account.as_deref(), !args.no_cache).await?;
     for secret in &secrets {
         print(secret.expose())?;
     }

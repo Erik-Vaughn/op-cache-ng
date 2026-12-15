@@ -435,6 +435,37 @@ fn value_thats_never_cached_is_read_by_op_each_time() {
 }
 
 #[test]
+fn read_with_no_cache_has_op_read_each_time_and_uses_no_daemon() {
+    let sandbox = Sandbox::new();
+
+    for _ in 0..2 {
+        let output = sandbox.run(&["read", "--no-cache", REFERENCE]);
+        assert_read_secret(&output);
+    }
+
+    assert_eq!(sandbox.op_calls(), 2);
+    sandbox.assert_no_daemon("");
+}
+
+#[test]
+fn read_with_no_cache_ignores_and_leaves_what_is_cached() {
+    let sandbox = Sandbox::with_op(&file_op());
+    sandbox.set_secret(b"old");
+    assert_eq!(sandbox.run(&["read", REFERENCE]).stdout, b"old");
+    sandbox.set_secret(b"new");
+
+    let fresh = sandbox.run(&["read", "--no-cache", REFERENCE]);
+    let cached = sandbox.run(&["read", REFERENCE]);
+
+    assert!(fresh.status.success(), "{fresh:?}");
+    assert_eq!(fresh.stdout, b"new");
+    assert_eq!(String::from_utf8_lossy(&fresh.stderr), "");
+    assert_eq!(cached.stdout, b"old");
+    let stats = sandbox.stdout(&["stats"]);
+    assert!(stats.contains('1'), "{stats}");
+}
+
+#[test]
 fn read_falls_back_to_op_when_the_cache_cant_be_used() {
     let sandbox = Sandbox::new();
     sandbox.block_daemon();
@@ -907,6 +938,22 @@ fn run_has_op_read_a_value_thats_never_cached_each_time() {
 
     for _ in 0..2 {
         let output = sandbox.run_with(&["run", &show], &[("OPC_A", OTP_REFERENCE)]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert_eq!(lines(&output.stdout)[0], format!("OPC_A={SECRET}"));
+    }
+
+    assert_eq!(sandbox.op_calls(), 2);
+    sandbox.assert_no_daemon("");
+}
+
+#[test]
+fn run_with_no_cache_has_op_read_each_time_and_uses_no_daemon() {
+    let sandbox = Sandbox::new();
+    let show = sandbox.show();
+
+    for _ in 0..2 {
+        let output = sandbox.run_with(&["run", "--no-cache", &show], &[("OPC_A", REFERENCE)]);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8_lossy(&output.stderr), "");
         assert_eq!(lines(&output.stdout)[0], format!("OPC_A={SECRET}"));
