@@ -1,0 +1,36 @@
+# Changelog
+
+## 0.1.0
+
+The first release of op-cache-ng, a rewrite of op-cache with the same commands: `read`, `run`, `status`, `stats`, `clear` and `stop`. The command is still `op-cache`. Before installing it, follow [Upgrading from op-cache 0.x](README.md#upgrading-from-op-cache-0x).
+
+These are the changes from op-cache's last version, 0.3.0 with the changes its changelog lists as unreleased.
+
+### Changed
+
+- The config file is `config.toml`, in TOML, in the folder that held `config.yaml`, with the same settings. When the folder has a `config.yaml` and no `config.toml`, each command warns that `config.yaml` isn't read.
+- A `ttl_seconds` or `max_entries` of 0 is an error, as an `op_timeout_seconds` of 0 already was.
+- The default socket on Linux is `daemon.sock` instead of `op-cache.sock`, in the same directory, and the default pipe on Windows is `\\.\pipe\op-cache-daemon-<your SID>` instead of `\\.\pipe\op-cache-<your SID>`. The client and daemon speak a new protocol, so op-cache-ng can't talk to a daemon op-cache 0.x started.
+- Each command opens one connection to the daemon, looks up all its secrets in one request, and stores what `op` read in one more. op-cache opened a connection for each secret it looked up or stored.
+- `run` has `op` read the secrets the cache doesn't have up to 4 at a time instead of up to 8 at once, and stops at the first one `op` can't read instead of reporting each failure.
+- `run` stores the secrets `op` read for it in one message, so when together they're over 10 MiB, none of them is stored, and the command prints a warning.
+- `status` also shows the daemon's version, and whether the next read will replace it.
+- `stats` also shows the total size of the cached secrets.
+- `status` and `stats` print "daemon not running" only when no socket or pipe exists or the socket refuses connections. When the connection fails another way, such as a socket you can't open, they print the error and exit 1, and `read` and `run` fall back to `op` with a warning instead of starting another daemon.
+- Errors and warnings each go to stderr as one line that starts with `op-cache:`. op-cache started an error with `Error:` and could spread it over several lines.
+- On Linux, the directory for the socket, pid file and log file is refused when it gives other users any permission, not only when they can write to it.
+- Building op-cache takes Rust 1.100 or later.
+
+### Added
+
+- `OP_CACHE_CONFIG` names a config file to read in place of the default one.
+- On Linux, the daemon also stops cleanly on SIGINT.
+- On Linux, the daemon stops within 30 seconds of its socket being deleted or replaced, as when logout removes the runtime directory, so it no longer keeps running out of reach of `status` and `stop`. It also leaves a socket that replaced its own alone when it exits.
+
+### Security
+
+- The cache key also covers `OP_SESSION` and `OP_BIOMETRIC_UNLOCK_ENABLED`, so a value read with one setting isn't served with another.
+- More references are never cached, so `op` reads them every time: a reference with any query parameter besides `attribute` or `attr` set to `type`, `value`, `id`, `purpose`, `content`, `size` or `name`, and `ssh-format=openssh`, and a reference containing `$` or `%`.
+- The daemon starts with an empty environment, or only `SystemRoot` on Windows, instead of the client's environment without its `OP_` variables.
+- On Windows, the daemon lets your other processes only query, wait for and end it, so they can't read or write its memory, start threads in it or debug it.
+- The client wipes its copies of each secret once it's done with them.
