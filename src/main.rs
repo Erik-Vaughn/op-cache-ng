@@ -35,6 +35,7 @@ use daemon::log::log;
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Read(args) => commands::run(|config| commands::read::run(config, args)),
+        Command::Run(args) => commands::exec(|config| commands::run::run(config, args)),
         Command::Status => commands::run(commands::status::run),
         Command::Stats => commands::run(commands::stats::run),
         Command::Clear => commands::run(commands::clear::run),

@@ -26,6 +26,9 @@ pub struct Cli {
 pub enum Command {
     /// Print a secret, from the cache when it's there
     Read(ReadArgs),
+    /// Run a command with each secret reference in its environment replaced
+    /// by the secret
+    Run(RunArgs),
     /// Show whether the daemon is running, with its process ID and version
     Status,
     /// Show how many secrets are cached and how often reads found them
@@ -49,6 +52,19 @@ pub struct ReadArgs {
     /// The account to read it from, by sign-in address, ID or email
     #[arg(long, value_parser = account_parser())]
     pub account: Option<OsString>,
+}
+
+/// The command to run, and the account to read its secrets from.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// The account to read the secrets from, by sign-in address, ID or email
+    #[arg(long, value_parser = account_parser())]
+    pub account: Option<OsString>,
+    /// The command to run, followed by its arguments
+    // Everything from the program on is the command's, options included, so
+    // no `--` is needed before it.
+    #[arg(required = true, trailing_var_arg = true)]
+    pub command: Vec<OsString>,
 }
 
 /// Parse an account name, which can't be empty and needn't be UTF-8.
@@ -126,7 +142,7 @@ mod tests {
     use clap::error::ErrorKind;
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, DaemonArgs, ReadArgs};
+    use super::{Cli, Command, DaemonArgs, ReadArgs, RunArgs};
     use crate::platform::ipc::Endpoint;
     use crate::testing::{REFERENCE, SOCKET, unusable_socket};
 
@@ -165,6 +181,14 @@ mod tests {
         match parse("read", args)? {
             Command::Read(args) => Ok(args),
             command => panic!("not read: {command:?}"),
+        }
+    }
+
+    /// What `op-cache run` makes of `args`.
+    fn parse_run<S: Into<OsString> + Clone>(args: &[S]) -> Result<RunArgs, clap::Error> {
+        match parse("run", args)? {
+            Command::Run(args) => Ok(args),
+            command => panic!("not run: {command:?}"),
         }
     }
 
@@ -289,13 +313,54 @@ mod tests {
 
     #[test]
     fn empty_account_is_refused() {
-        let error = parse_read(&[REFERENCE, "--account="]).unwrap_err();
+        let errors = [
+            parse_read(&[REFERENCE, "--account="]).unwrap_err(),
+            parse_run(&["--account=", "env"]).unwrap_err(),
+        ];
 
-        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
-        assert!(
-            error.to_string().contains("the account can't be empty"),
-            "{error}"
-        );
+        for error in errors {
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+            assert!(
+                error.to_string().contains("the account can't be empty"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn options_after_the_program_are_the_commands() {
+        let args = parse_run(&["--account", "team", "env", "--account", "x", "-v"]).unwrap();
+
+        assert_eq!(args.account, Some("team".into()));
+        assert_eq!(args.command, ["env", "--account", "x", "-v"]);
+    }
+
+    #[test]
+    fn double_dash_before_the_command_is_optional() {
+        let args = parse_run(&["--", "env", "-v"]).unwrap();
+
+        assert_eq!(args.account, None);
+        assert_eq!(args.command, ["env", "-v"]);
+    }
+
+    #[test]
+    fn run_needs_a_command() {
+        for args in [&[][..], &["--account", "team"], &["--"]] {
+            let error = parse_run(args).unwrap_err();
+
+            assert_eq!(
+                error.kind(),
+                ErrorKind::MissingRequiredArgument,
+                "{args:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn option_op_cache_doesnt_have_is_refused_before_the_program() {
+        let error = parse_run(&["--verbose", "env"]).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{error}");
     }
 
     #[cfg(unix)]

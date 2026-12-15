@@ -1,24 +1,27 @@
 //! The commands a user runs. Each loads the config and runs on a runtime of
 //! its own. What went wrong is reported on stderr as one line that starts
 //! with `op-cache: `, and the command exits with 1. A warning is reported the
-//! same way, but the command still succeeds.
+//! same way, but the command still succeeds. `run` ends by running a program
+//! in op-cache's place, and exits as that program does.
 
 pub mod clear;
 pub mod read;
+pub mod run;
 pub mod stats;
 pub mod status;
 pub mod stop;
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use crate::client::session::{self, Session};
 use crate::client::{launch, resolve};
 use crate::config::{self, Config};
+use crate::platform::process;
 use crate::reference::Reference;
 use crate::secret::Secret;
 
@@ -42,6 +45,27 @@ where
             ExitCode::FAILURE
         }
     }
+}
+
+/// Run `command` with the config, then run the program it gives in
+/// op-cache's place, which this returns from only when that program can't be
+/// started. The runtime is gone by then, so nothing of op-cache's is left
+/// running beside the program.
+pub fn exec<F, Fut>(command: F) -> ExitCode
+where
+    F: FnOnce(Config) -> Fut,
+    Fut: Future<Output = Result<Command, Error>>,
+{
+    let error = match load_and_run(command) {
+        Ok(command) => {
+            let program = command.get_program().to_owned();
+            let error = process::run_command(command);
+            Error::Start { program, error }
+        }
+        Err(error) => error,
+    };
+    report(&error);
+    ExitCode::FAILURE
 }
 
 /// Load the config, reporting its warning if it has one, and run `command`
@@ -134,6 +158,15 @@ pub enum Error {
     /// No daemon is running. This isn't a failure: `run` prints that and
     /// succeeds.
     NotRunning,
+    /// A variable couldn't be given its secret.
+    Variable(run::VariableError),
+    /// The program couldn't be started.
+    Start {
+        /// The program, as it was given.
+        program: OsString,
+        /// Why it couldn't be started.
+        error: io::Error,
+    },
     /// The daemon couldn't be stopped.
     Stop(launch::Error),
     /// What the command prints couldn't be written to stdout.
@@ -154,6 +187,10 @@ impl fmt::Display for Error {
             Self::Resolve(error) => write!(f, "{error}"),
             Self::Session(error) => write!(f, "{error}"),
             Self::NotRunning => write!(f, "{NOT_RUNNING}"),
+            Self::Variable(error) => write!(f, "{error}"),
+            Self::Start { program, error } => {
+                write!(f, "couldn't run {}: {error}", program.display())
+            }
             Self::Stop(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "couldn't write to stdout: {error}"),
         }
