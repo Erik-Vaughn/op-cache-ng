@@ -126,6 +126,32 @@ impl Sandbox {
         finish(command, args)
     }
 
+    /// Run op-cache with `args`, with `input` on its stdin.
+    #[cfg(unix)]
+    fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> Output {
+        use std::io::Write;
+
+        let mut command = self.command(args);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        // Written on another thread, so a run that doesn't read it can't
+        // block the test.
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(child.wait_with_output()));
+        receiver
+            .recv_timeout(RUN_TIMEOUT)
+            .unwrap_or_else(|_| panic!("op-cache {args:?} didn't finish in time"))
+            .unwrap()
+    }
+
     /// Run op-cache with `args`, check that it succeeded without a word on
     /// stderr, and return what it printed.
     fn stdout(&self, args: &[&str]) -> String {
@@ -1268,4 +1294,146 @@ printf 'children=[%s]\n' "$pids""#;
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
     assert_eq!(lines(&output.stdout), ["children=[]"]);
     assert_eq!(sandbox.op_calls(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_fills_in_a_template_from_stdin_and_caches_the_secrets() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let template =
+        "a: {{ op://v/i/a }}\nb: {{op://v/i/b}}\na again: {{ op://v/i/a }}\nbare: op://v/i/c\n";
+
+    for _ in 0..2 {
+        let output = sandbox.run_with_stdin(&["inject"], template.as_bytes());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "a: op://v/i/a\nb: op://v/i/b\na again: op://v/i/a\nbare: op://v/i/c\n"
+        );
+    }
+    // a is read once however often it's used, and both are cached after that.
+    assert_eq!(sandbox.op_calls(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_reads_a_template_file_and_writes_a_private_output_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::with_op(&echo_op());
+    let input = sandbox.dir.path().join("in.tpl");
+    let out = sandbox.dir.path().join("out.txt");
+    fs::write(&input, "x={{ op://v/i/a }}\n").unwrap();
+    let (input_arg, out_arg) = (input.to_str().unwrap(), out.to_str().unwrap());
+
+    let output = sandbox.run(&["inject", "-i", input_arg, "-o", out_arg]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "x=op://v/i/a\n");
+    assert_eq!(
+        fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // A file that's there is kept unless --force says otherwise.
+    fs::write(&out, "old").unwrap();
+    let output = sandbox.run(&["inject", "-i", input_arg, "-o", out_arg]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "old");
+
+    let output = sandbox.run(&[
+        "inject",
+        "-f",
+        "--file-mode",
+        "640",
+        "-i",
+        input_arg,
+        "-o",
+        out_arg,
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "x=op://v/i/a\n");
+
+    // The mode is for a file that's created.
+    fs::remove_file(&out).unwrap();
+    let output = sandbox.run(&[
+        "inject",
+        "--file-mode",
+        "640",
+        "-i",
+        input_arg,
+        "-o",
+        out_arg,
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_writes_nothing_when_a_secret_cant_be_read() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let out = sandbox.dir.path().join("out.txt");
+    let template = "{{ op://v/i/a }} {{ op://v/i/missing }}";
+
+    let output = sandbox.run_with_stdin(&["inject"], template.as_bytes());
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no such item"), "{stderr}");
+
+    let output = sandbox.run_with_stdin(
+        &["inject", "-o", out.to_str().unwrap()],
+        template.as_bytes(),
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!out.exists(), "a failed read leaves no file");
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_with_no_references_reads_nothing_and_copies_the_template() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let template = b"plain \xff text with op://v/i/f and a stray }}\n";
+
+    let output = sandbox.run_with_stdin(&["inject"], template);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, template);
+    assert_eq!(sandbox.op_calls(), 0);
+    sandbox.assert_no_daemon("no references");
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_refuses_a_template_it_cant_fill_in_before_reading_anything() {
+    let sandbox = Sandbox::with_op(&echo_op());
+
+    let output = sandbox.run_with_stdin(&["inject"], b"ok {{ op://v/i/a }}\n  {{ hunter2 }}\n");
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert_one_line(output.stderr, "op-cache: the template: line 2, column 3: ");
+    assert_eq!(sandbox.op_calls(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_with_no_cache_has_op_read_each_time_and_uses_no_daemon() {
+    let sandbox = Sandbox::with_op(&echo_op());
+
+    for _ in 0..2 {
+        let output = sandbox.run_with_stdin(&["inject", "--no-cache"], b"{{ op://v/i/a }}");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"op://v/i/a");
+    }
+    assert_eq!(sandbox.op_calls(), 2);
+    sandbox.assert_no_daemon("--no-cache");
 }
