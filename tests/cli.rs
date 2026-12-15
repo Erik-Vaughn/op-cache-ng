@@ -252,6 +252,20 @@ fn counting_op() -> String {
     format!("echo call>>\"%~dp0op-calls\"\r\n<nul set /p ={SECRET}\r\nexit /b 0")
 }
 
+/// A fake `op` that counts how often it runs and prints the reference it's
+/// given, or fails for one that contains `missing`.
+#[cfg(unix)]
+fn echo_op() -> String {
+    "#!/bin/sh\n\
+     echo call >> \"$(dirname \"$0\")/op-calls\"\n\
+     for last; do :; done\n\
+     case \"$last\" in\n\
+     *missing*) echo '[ERROR] no such item' >&2; exit 1;;\n\
+     esac\n\
+     printf %s \"$last\"\n"
+        .to_owned()
+}
+
 /// A fake `op` that prints part of a value, then fails with a message.
 #[cfg(unix)]
 fn failing_op() -> String {
@@ -432,6 +446,60 @@ fn value_thats_never_cached_is_read_by_op_each_time() {
 
     assert_eq!(sandbox.op_calls(), 2);
     sandbox.assert_no_daemon("");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_prints_several_secrets_in_order_with_a_newline_between() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let (a, b, c) = ("op://v/i/a", "op://v/i/b", "op://v/i/c");
+
+    // b is cached first, so the read has a hit between two misses.
+    assert_eq!(sandbox.stdout(&["read", b]), b);
+    let output = sandbox.run(&["read", a, b, c]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{a}\n{b}\n{c}")
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(sandbox.op_calls(), 3, "b was read once");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_separator_goes_between_secrets_only() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let (a, b) = ("op://v/i/a", "op://v/i/b");
+
+    assert_eq!(
+        sandbox.stdout(&["read", "--separator", r"\0", a, b]),
+        format!("{a}\0{b}")
+    );
+    assert_eq!(
+        sandbox.stdout(&["read", "--separator=", a, b]),
+        format!("{a}{b}")
+    );
+    assert_eq!(sandbox.stdout(&["read", "--separator", ", ", a]), a);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_prints_nothing_when_one_of_several_secrets_cant_be_read() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let (a, c) = ("op://v/i/a", "op://v/i/c");
+
+    let output = sandbox.run(&["read", a, "op://v/i/missing", c]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no such item"), "{stderr}");
+    // What was read is cached, so reading again doesn't run op for it.
+    let calls = sandbox.op_calls();
+    assert_eq!(sandbox.stdout(&["read", a]), a);
+    assert_eq!(sandbox.op_calls(), calls);
 }
 
 #[test]
