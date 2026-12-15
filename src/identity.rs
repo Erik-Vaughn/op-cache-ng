@@ -50,16 +50,14 @@ impl Identity {
     /// file. `account` is the `--account` option, if given.
     pub fn from_env(account: Option<&OsStr>) -> Self {
         let mut identity = Self::from_vars(account, env::vars_os());
-        // 1Password doesn't document where `op` keeps its config on Windows,
-        // so there the file is left out.
-        if !cfg!(windows) {
-            let dirs = op_config_dirs(
-                identity.config_dir.as_deref(),
-                env::var_os("XDG_CONFIG_HOME").as_deref(),
-                env::home_dir().as_deref(),
-            );
-            identity.config_file = read_op_config(&dirs);
-        }
+        // `op` uses the same folders on every platform. On Windows `home_dir`
+        // is the user profile, where `op` keeps `.config\op\config`.
+        let dirs = op_config_dirs(
+            identity.config_dir.as_deref(),
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+            env::home_dir().as_deref(),
+        );
+        identity.config_file = read_op_config(&dirs);
         identity
     }
 
@@ -197,7 +195,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
 
-    use super::{Identity, is_session_var, op_config_dirs};
+    use super::{Identity, is_session_var, op_config_dirs, read_op_config};
     use crate::testing::{not_utf8, vars};
 
     fn from_vars(pairs: &[(&str, &str)]) -> Identity {
@@ -312,6 +310,25 @@ mod tests {
 
         let identity = from_vars(&[("op_account", "account")]);
         assert_eq!(identity.fields()[0].is_some(), cfg!(windows));
+    }
+
+    #[test]
+    fn the_config_is_read_from_the_first_folder_that_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for dir in [&first, &second] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(
+                dir.join("config"),
+                dir.file_name().unwrap().as_encoded_bytes(),
+            )
+            .unwrap();
+        }
+        let config = read_op_config(&[missing.clone(), first, second]).unwrap();
+        assert_eq!(config.expose(), b"first");
+        assert!(read_op_config(&[missing]).is_none());
     }
 
     #[test]
