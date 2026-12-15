@@ -27,8 +27,6 @@ use wire::{LENGTH_LEN, Reader};
 
 pub use wire::{HEADER_LEN, MAX_PAYLOAD, payload_len};
 
-// Nothing outside the tests uses these until the server does.
-#[allow(unused_imports)]
 pub use io::{read_frame, write_frame};
 
 /// The protocol version this build speaks. It changes whenever an encoding

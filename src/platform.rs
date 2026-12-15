@@ -6,17 +6,14 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-// Nothing outside the tests uses `fs`, `ipc` or `process` until the daemon does.
 #[cfg(target_os = "linux")]
 mod unix;
 #[cfg(target_os = "linux")]
-#[allow(unused_imports)]
 pub use unix::{fs, ipc, process};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-#[allow(unused_imports)]
 pub use windows::{fs, ipc, process};
 
 #[cfg(not(any(target_os = "linux", windows)))]
