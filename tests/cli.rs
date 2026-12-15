@@ -1,0 +1,691 @@
+//! End-to-end tests that run op-cache with a fake `op` and a daemon of the
+//! test's own, which listens where a temporary config says.
+
+#[path = "support/script.rs"]
+mod script;
+
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+#[cfg(any(windows, target_os = "linux"))]
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use script::write_script;
+
+/// A reference whose value can be cached.
+const REFERENCE: &str = "op://vault/item/field";
+
+/// A reference whose value is never cached.
+const OTP_REFERENCE: &str = "op://vault/item/totp?attribute=otp";
+
+/// What the fake `op` prints.
+const SECRET: &str = "s3cret-value";
+
+/// How long one run of op-cache may take. A run that takes longer is most
+/// likely waiting on a daemon that holds its output open.
+const RUN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long the daemon may take to finish stopping.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait between checks on the daemon.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// A temporary folder with a fake `op` and a config that has op-cache read
+/// secrets with it and run its daemon on an endpoint of its own. Dropping it
+/// stops the daemon if one is still running.
+struct Sandbox {
+    dir: tempfile::TempDir,
+    /// The daemon's log.
+    log: PathBuf,
+    /// The daemon's pid file.
+    pid: PathBuf,
+}
+
+impl Sandbox {
+    /// A sandbox whose `op` prints `SECRET` and counts how often it runs.
+    fn new() -> Self {
+        Self::with_op(&counting_op())
+    }
+
+    /// A sandbox whose `op` runs `script`.
+    fn with_op(script: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let op = write_script(dir.path(), "op", script);
+        let (endpoint, log, pid) = endpoint(dir.path());
+        #[cfg(windows)]
+        for path in [&log, &pid] {
+            remove(path);
+        }
+        // Literal strings, so a Windows path's backslashes aren't escapes.
+        fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "socket_path = '{}'\nop_path = '{}'\n",
+                endpoint.display(),
+                op.display()
+            ),
+        )
+        .unwrap();
+        Self { dir, log, pid }
+    }
+
+    /// The config file.
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("config.toml")
+    }
+
+    /// op-cache with `args`, set to use this sandbox's config. The user's own
+    /// `OP_` settings and `op://` references are left out of its environment.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_op-cache"));
+        command.args(args).stdin(Stdio::null());
+        for (name, value) in env::vars_os() {
+            // Windows ignores case in variable names.
+            let is_op_var = name
+                .to_ascii_uppercase()
+                .as_encoded_bytes()
+                .starts_with(b"OP_");
+            if is_op_var || value.as_encoded_bytes().starts_with(b"op://") {
+                command.env_remove(name);
+            }
+        }
+        command.env("OP_CACHE_CONFIG", self.config());
+        // op's own config, which the cache's keys depend on, is looked for
+        // here.
+        #[cfg(unix)]
+        command
+            .env("HOME", self.dir.path())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"));
+        command
+    }
+
+    /// Run op-cache with `args`, and return what it printed and how it
+    /// exited.
+    fn run(&self, args: &[&str]) -> Output {
+        finish(self.command(args), args)
+    }
+
+    /// Run op-cache with `args` and `vars` added to its environment, and
+    /// return what it printed and how it exited.
+    fn run_with<V: AsRef<OsStr>>(&self, args: &[&str], vars: &[(&str, V)]) -> Output {
+        let mut command = self.command(args);
+        for (name, value) in vars {
+            command.env(name, value);
+        }
+        finish(command, args)
+    }
+
+    /// Run op-cache with `args`, check that it succeeded without a word on
+    /// stderr, and return what it printed.
+    fn stdout(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(output.status.success(), "op-cache {args:?}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Check that no daemon was started, which leaves no log or pid file.
+    /// `what` names the case in a failure message.
+    fn assert_no_daemon(&self, what: &str) {
+        assert!(!self.log.exists(), "{what}");
+        assert!(!self.pid.exists(), "{what}");
+    }
+
+    /// How many times `op` has run.
+    fn op_calls(&self) -> usize {
+        fs::read_to_string(self.dir.path().join("op-calls"))
+            .map_or(0, |calls| calls.lines().count())
+    }
+
+    /// Put a folder where the daemon's log goes, which keeps a daemon from
+    /// starting.
+    fn block_daemon(&self) {
+        #[cfg(unix)]
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(self.log.parent().unwrap())
+            .unwrap();
+        fs::create_dir(&self.log).unwrap();
+    }
+
+    /// Write `secret` as what `file_op` prints.
+    fn set_secret(&self, secret: &[u8]) {
+        fs::write(self.dir.path().join("secret"), secret).unwrap();
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        // A test that failed may have left its daemon running.
+        let _ = self
+            .command(&["stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // The daemon's files are in the user's own app data folder, so
+        // they're removed with it.
+        #[cfg(windows)]
+        for path in [&self.log, &self.pid] {
+            remove(path);
+        }
+    }
+}
+
+/// The endpoint for a sandbox in `dir`, with the daemon's log and pid file.
+/// The socket is in a folder of its own, which the client creates private.
+#[cfg(unix)]
+fn endpoint(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let socket = dir.join("run").join("daemon.sock");
+    let log = PathBuf::from(format!("{}.log", socket.display()));
+    let pid = PathBuf::from(format!("{}.pid", socket.display()));
+    (socket, log, pid)
+}
+
+/// The endpoint for a sandbox, with the daemon's log and pid file. Pipe names
+/// are shared by the whole machine, so each sandbox gets its own.
+#[cfg(windows)]
+fn endpoint(_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = format!(
+        "op-cache-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let app_dir = Path::new(&env::var_os("LOCALAPPDATA").unwrap()).join("op-cache");
+    (
+        PathBuf::from(format!(r"\\.\pipe\{name}")),
+        app_dir.join(format!("{name}.log")),
+        app_dir.join(format!("{name}.pid")),
+    )
+}
+
+/// Remove the file or empty folder at `path`, if there's one. A daemon that
+/// has just stopped listening may still hold its pid file for a moment, so a
+/// failure is retried for a while.
+#[cfg(windows)]
+fn remove(path: &Path) {
+    wait_until("the daemon to release its file", || {
+        let removed = if path.is_dir() {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match removed {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    });
+}
+
+/// A fake `op` that prints `SECRET` with no newline, and adds a line to
+/// `op-calls` beside it each time it runs.
+#[cfg(unix)]
+fn counting_op() -> String {
+    format!("#!/bin/sh\necho call >> \"$(dirname \"$0\")/op-calls\"\nprintf %s '{SECRET}'\n")
+}
+
+#[cfg(windows)]
+fn counting_op() -> String {
+    // `set /p` prints without a newline, but fails for lack of input, hence
+    // the explicit exit code.
+    format!("echo call>>\"%~dp0op-calls\"\r\n<nul set /p ={SECRET}\r\nexit /b 0")
+}
+
+/// A fake `op` that prints part of a value, then fails with a message.
+#[cfg(unix)]
+fn failing_op() -> String {
+    "#!/bin/sh\nprintf %s partial\necho '[ERROR] no such item' >&2\nexit 1\n".to_owned()
+}
+
+#[cfg(windows)]
+fn failing_op() -> String {
+    "<nul set /p =partial\r\n>&2 echo [ERROR] no such item\r\nexit /b 1".to_owned()
+}
+
+/// A fake `op` that prints the file `secret` beside it, byte for byte.
+#[cfg(unix)]
+fn file_op() -> String {
+    "#!/bin/sh\ncat \"$(dirname \"$0\")/secret\"\n".to_owned()
+}
+
+#[cfg(windows)]
+fn file_op() -> String {
+    // `type` copies the file's bytes to a pipe as they are, NULs included.
+    "type \"%~dp0secret\"".to_owned()
+}
+
+/// Run `command`, and return what it printed and how it exited. `args` are
+/// op-cache's, which name the run when it doesn't finish in time.
+fn finish(mut command: Command, args: &[&str]) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The output is read on another thread, so a run that never finishes
+    // fails the test instead of hanging it.
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(child.wait_with_output()));
+    let output = receiver.recv_timeout(RUN_TIMEOUT).unwrap_or_else(|_| {
+        panic!(
+            "op-cache {args:?} didn't finish within {} s",
+            RUN_TIMEOUT.as_secs()
+        )
+    });
+    output.unwrap()
+}
+
+/// Check that `stderr` is the one-line warning that a read couldn't use the
+/// cache.
+fn assert_fell_back(stderr: Vec<u8>) {
+    assert_one_line(
+        stderr,
+        "op-cache: couldn't use the cache, so op read the secrets directly: ",
+    );
+}
+
+/// Check that a successful `read` printed `SECRET` and nothing on stderr.
+fn assert_read_secret(output: &Output) {
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, SECRET.as_bytes());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+/// Check that `stderr` is one line that starts with `prefix`.
+fn assert_one_line(stderr: Vec<u8>, prefix: &str) {
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert!(stderr.starts_with(prefix), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+/// Poll `done` until it holds, failing the test if it doesn't soon.
+fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    wait_until_within(WAIT_TIMEOUT, what, done);
+}
+
+/// Poll `done` until it holds, failing the test if it doesn't within
+/// `timeout`.
+fn wait_until_within(timeout: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// The pid of the daemon in `sandbox`, from its log. Windows doesn't let the
+/// pid file be read while the daemon holds its lock.
+fn daemon_pid(sandbox: &Sandbox) -> u32 {
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    log.lines()
+        .find_map(|line| line.split_once(" starting with pid ").map(|(_, pid)| pid))
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or_else(|| panic!("no pid in the log: {log}"))
+}
+
+#[test]
+fn read_prints_the_secret_and_caches_it() {
+    let sandbox = Sandbox::new();
+
+    for _ in 0..2 {
+        let output = sandbox.run(&["read", REFERENCE]);
+        // A read that couldn't use the cache would warn on stderr.
+        assert_read_secret(&output);
+    }
+    assert_eq!(sandbox.op_calls(), 1);
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    assert!(log.contains("listening on"), "{log}");
+
+    assert_eq!(sandbox.stdout(&["stop"]), "daemon stopped\n");
+
+    wait_until("the daemon to log that it stopped", || {
+        fs::read_to_string(&sandbox.log).is_ok_and(|log| log.trim_end().ends_with(" stopped"))
+    });
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    assert!(!log.contains(SECRET), "{log}");
+}
+
+#[test]
+fn read_prints_the_secret_byte_for_byte() {
+    // Spaces and line endings at either end, a NUL and a byte that isn't
+    // valid UTF-8, then an empty field. Ctrl-Z is left out, as Windows'
+    // `type` may stop at it.
+    let secrets: [&[u8]; 2] = [b" lead\r\nmid\0dle\xff tail\n", b""];
+    for secret in secrets {
+        let sandbox = Sandbox::with_op(&file_op());
+        sandbox.set_secret(secret);
+        let first = sandbox.run(&["read", REFERENCE]);
+        // op now prints something else, so the second read shows that the
+        // cache gives back the bytes it was given.
+        sandbox.set_secret(b"changed");
+        let second = sandbox.run(&["read", REFERENCE]);
+
+        for output in [first, second] {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, secret);
+            assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        }
+    }
+}
+
+#[test]
+fn value_thats_never_cached_is_read_by_op_each_time() {
+    let sandbox = Sandbox::new();
+
+    for _ in 0..2 {
+        let output = sandbox.run(&["read", OTP_REFERENCE]);
+        assert_read_secret(&output);
+    }
+
+    assert_eq!(sandbox.op_calls(), 2);
+    sandbox.assert_no_daemon("");
+}
+
+#[test]
+fn read_falls_back_to_op_when_the_cache_cant_be_used() {
+    let sandbox = Sandbox::new();
+    sandbox.block_daemon();
+
+    let output = sandbox.run(&["read", REFERENCE]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, SECRET.as_bytes());
+    assert_fell_back(output.stderr);
+    assert_eq!(sandbox.op_calls(), 1);
+}
+
+#[test]
+fn op_failure_is_reported_and_nothing_is_printed() {
+    let sandbox = Sandbox::with_op(&failing_op());
+
+    let output = sandbox.run(&["read", REFERENCE]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "op-cache: [ERROR] no such item\n"
+    );
+}
+
+/// op's config file lists the accounts signed in and the one used last, so
+/// a change to it has op read the secret again. op-cache doesn't read the
+/// file on Windows.
+#[cfg(unix)]
+#[test]
+fn secret_is_read_again_when_ops_config_changes() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.dir.path();
+    let write_config = |dir: &Path, contents: &str| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("config"), contents).unwrap();
+    };
+    // Read the secret, and return how many times op has run.
+    let read = |vars: &[(&str, &Path)]| {
+        let output = sandbox.run_with(&["read", REFERENCE], vars);
+        assert_read_secret(&output);
+        sandbox.op_calls()
+    };
+
+    assert_eq!(read(&[]), 1);
+
+    // `$XDG_CONFIG_HOME/op` is the last place op looks.
+    let xdg = home.join("config").join("op");
+    write_config(&xdg, "first");
+    assert_eq!(read(&[]), 2);
+    assert_eq!(read(&[]), 2);
+    write_config(&xdg, "second");
+    assert_eq!(read(&[]), 3);
+
+    // `~/.config/op` comes before it, so its file is the one that counts.
+    let home_config = home.join(".config").join("op");
+    write_config(&home_config, "third");
+    assert_eq!(read(&[]), 4);
+    write_config(&xdg, "fourth");
+    assert_eq!(read(&[]), 4);
+
+    // `OP_CONFIG_DIR` is the only place op looks when it's set.
+    let own = home.join("own");
+    write_config(&own, "fifth");
+    let vars = [("OP_CONFIG_DIR", own.as_path())];
+    assert_eq!(read(&vars), 5);
+    write_config(&own, "sixth");
+    assert_eq!(read(&vars), 6);
+}
+
+/// When `op` signs in to another account while it reads, which changes its
+/// config file, what it read isn't cached under the key made before it ran.
+/// Otherwise a switch back to the first account would be given the value read
+/// for the second.
+#[cfg(unix)]
+#[test]
+fn secret_read_while_the_account_changes_is_not_cached() {
+    // This `op` switches accounts as it reads, then prints `SECRET`.
+    let script = format!(
+        "#!/bin/sh\n\
+         echo call >> \"$(dirname \"$0\")/op-calls\"\n\
+         echo second > \"$(dirname \"$0\")/config/op/config\"\n\
+         printf %s '{SECRET}'\n"
+    );
+    let sandbox = Sandbox::with_op(&script);
+    // `$XDG_CONFIG_HOME/op` is where op-cache looks for op's config here.
+    let op_config = sandbox.dir.path().join("config").join("op");
+    fs::create_dir_all(&op_config).unwrap();
+    let read = || {
+        let output = sandbox.run(&["read", REFERENCE]);
+        assert_read_secret(&output);
+        sandbox.op_calls()
+    };
+
+    fs::write(op_config.join("config"), "first").unwrap();
+    assert_eq!(read(), 1);
+
+    // Back to the first account: nothing was cached for it.
+    fs::write(op_config.join("config"), "first").unwrap();
+    assert_eq!(read(), 2);
+
+    // The config now names the second account and op leaves it unchanged, so
+    // this read is cached and the next one is a hit.
+    assert_eq!(read(), 3);
+    assert_eq!(read(), 3);
+}
+
+/// A secret cached for one identity is never given to another, so changing
+/// the account, a token or which accounts have sessions has op read it again.
+#[test]
+fn secret_is_read_again_for_another_identity() {
+    let sandbox = Sandbox::new();
+    // Read the secret with `args` after the reference and `vars` added, and
+    // return how many times op has run.
+    let read = |args: &[&str], vars: &[(&str, &str)]| {
+        let output = sandbox.run_with(&[&["read", REFERENCE][..], args].concat(), vars);
+        assert_read_secret(&output);
+        sandbox.op_calls()
+    };
+
+    assert_eq!(read(&[], &[]), 1);
+    assert_eq!(read(&[], &[]), 1);
+
+    // The account counts whether it comes from `--account` or `OP_ACCOUNT`,
+    // and `--account` wins.
+    assert_eq!(read(&["--account", "team"], &[]), 2);
+    assert_eq!(read(&[], &[("OP_ACCOUNT", "team")]), 2);
+    assert_eq!(read(&["--account", "team"], &[("OP_ACCOUNT", "other")]), 2);
+    assert_eq!(read(&[], &[("OP_ACCOUNT", "other")]), 3);
+
+    assert_eq!(read(&["--account", "fresh"], &[]), 4);
+    assert_eq!(read(&["--account", "fresh"], &[]), 4);
+
+    // Each token is an identity of its own.
+    assert_eq!(read(&[], &[("OP_SERVICE_ACCOUNT_TOKEN", "token-1")]), 5);
+    assert_eq!(read(&[], &[("OP_SERVICE_ACCOUNT_TOKEN", "token-2")]), 6);
+    assert_eq!(read(&[], &[("OP_SERVICE_ACCOUNT_TOKEN", "token-1")]), 6);
+
+    // An `OP_SESSION_*` name says which account is signed in, but its token
+    // changes with each sign-in, so only the name counts.
+    assert_eq!(read(&[], &[("OP_SESSION_team", "token-1")]), 7);
+    assert_eq!(read(&[], &[("OP_SESSION_team", "token-2")]), 7);
+    assert_eq!(read(&[], &[("OP_SESSION_other", "token-1")]), 8);
+}
+
+/// Check that the daemon in `sandbox` stopped for `reason` and cleaned up:
+/// its pid file is kept but emptied, its log ends with its stopping, nothing
+/// is listening, and the next read starts a new daemon with an empty cache.
+fn assert_stopped_cleanly(sandbox: &Sandbox, reason: &str) {
+    // Windows doesn't let the pid file be read until the daemon frees its
+    // lock.
+    wait_until("the daemon to empty its pid file", || {
+        fs::read(&sandbox.pid).is_ok_and(|pid| pid.is_empty())
+    });
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    let stopping = format!(" stopping because {reason}");
+    assert!(log.lines().any(|line| line.ends_with(&stopping)), "{log}");
+    assert!(log.trim_end().ends_with(" stopped"), "{log}");
+    // Dropping the listener removes the socket.
+    #[cfg(unix)]
+    assert!(!sandbox.dir.path().join("run").join("daemon.sock").exists());
+
+    let op_calls = sandbox.op_calls();
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+    assert_eq!(sandbox.op_calls(), op_calls + 1);
+}
+
+#[test]
+fn stop_cleans_up() {
+    let sandbox = Sandbox::new();
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+
+    assert_eq!(sandbox.stdout(&["stop"]), "daemon stopped\n");
+
+    assert_stopped_cleanly(&sandbox, "a client asked");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_cleans_up() {
+    let sandbox = Sandbox::new();
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+    let pid = fs::read_to_string(&sandbox.pid).unwrap();
+    let pid: libc::pid_t = pid
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("no pid in the pid file: {pid:?}"));
+
+    // SAFETY: `kill` only sends a signal. The daemon has just served a read
+    // and nothing has stopped it, so the pid is still its own.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+    assert_stopped_cleanly(&sandbox, "the daemon was told to");
+}
+
+/// The daemon checks its socket on its 30-second maintenance tick, so this
+/// waits a little longer than that.
+#[cfg(unix)]
+#[test]
+fn daemon_stops_when_its_socket_is_deleted() {
+    let sandbox = Sandbox::new();
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+
+    fs::remove_file(sandbox.dir.path().join("run").join("daemon.sock")).unwrap();
+
+    wait_until_within(
+        Duration::from_secs(40),
+        "the orphaned daemon to empty its pid file",
+        || fs::read(&sandbox.pid).is_ok_and(|pid| pid.is_empty()),
+    );
+    assert_stopped_cleanly(&sandbox, "its socket was deleted or replaced");
+}
+
+#[test]
+fn commands_that_read_no_secret_start_no_daemon() {
+    let sandbox = Sandbox::new();
+
+    assert_eq!(sandbox.stdout(&["stop"]), "daemon not running\n");
+    sandbox.assert_no_daemon("stop");
+}
+
+/// The daemon keeps other processes of the user's out of its memory, and
+/// keeps its memory out of crash dumps. This checks it from outside, as such
+/// a process would see it.
+#[test]
+fn daemon_hardens_itself() {
+    let sandbox = Sandbox::new();
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), SECRET);
+    let pid = daemon_pid(&sandbox);
+
+    // Each step the daemon couldn't take would be a warning here.
+    let log = fs::read_to_string(&sandbox.log).unwrap();
+    assert!(!log.contains("warning:"), "{log}");
+
+    // An undumpable process's memory can't be read through `/proc` by a
+    // process of the same user, unless it runs as root.
+    #[cfg(target_os = "linux")]
+    {
+        let error = fs::read(format!("/proc/{pid}/environ")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+        let core = limits
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .unwrap_or_else(|| panic!("no core file size in the limits: {limits}"));
+        // The soft and hard limits follow the limit's four-word name.
+        let core_limits: Vec<_> = core.split_whitespace().skip(4).take(2).collect();
+        assert_eq!(core_limits, ["0", "0"], "{core}");
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+        };
+
+        let open = |access| {
+            // SAFETY: OpenProcess takes only plain values.
+            let process = unsafe { OpenProcess(access, 0, pid) };
+            if process.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: OpenProcess succeeded, so `process` is a new handle
+            // that nothing else owns.
+            Ok(unsafe { OwnedHandle::from_raw_handle(process) })
+        };
+        // The daemon lets the user's processes see that it's running, which
+        // also shows that the pid is its own.
+        open(PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
+        let error = open(PROCESS_VM_READ).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED.cast_signed()),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn config_that_cant_be_used_is_reported_on_one_line() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.config();
+    // The sandbox's own endpoint stays in the config, so nothing here can
+    // reach the user's daemon.
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}ttl_seconds = 0\n")).unwrap();
+
+    let output = sandbox.run(&["read", REFERENCE]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert_one_line(output.stderr, &format!("op-cache: {}: ", config.display()));
+    assert_eq!(sandbox.op_calls(), 0);
+}

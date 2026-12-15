@@ -5,11 +5,13 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
 
 use crate::daemon::Settings;
 use crate::platform::EndpointError;
 use crate::platform::ipc::Endpoint;
+use crate::reference::Reference;
 
 /// The command line. Its description is the one in Cargo.toml.
 #[derive(Debug, Parser)]
@@ -22,10 +24,40 @@ pub struct Cli {
 /// What op-cache is asked to do.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Print a secret, from the cache when it's there
+    Read(ReadArgs),
+    /// Stop the daemon, which forgets every cached secret
+    Stop,
     /// Run the daemon
     // Only the client starts the daemon, so it's left out of the help.
     #[command(hide = true)]
     Daemon(DaemonArgs),
+}
+
+/// The secret to read.
+#[derive(Debug, Args)]
+pub struct ReadArgs {
+    /// The secret reference, such as op://vault/item/field
+    #[arg(value_parser = Reference::parse)]
+    pub reference: Reference,
+    /// The account to read it from, by sign-in address, ID or email
+    #[arg(long, value_parser = account_parser())]
+    pub account: Option<OsString>,
+}
+
+/// Parse an account name, which can't be empty and needn't be UTF-8.
+// A name that isn't UTF-8 is passed to op as it's given.
+fn account_parser() -> impl TypedValueParser<Value = OsString> {
+    OsStringValueParser::new().try_map(non_empty)
+}
+
+/// `value`, unless it's empty, since an empty account names no account.
+fn non_empty(value: OsString) -> Result<OsString, &'static str> {
+    if value.is_empty() {
+        Err("the account can't be empty")
+    } else {
+        Ok(value)
+    }
 }
 
 /// The settings the daemon runs with.
@@ -88,9 +120,9 @@ mod tests {
     use clap::error::ErrorKind;
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, DaemonArgs};
+    use super::{Cli, Command, DaemonArgs, ReadArgs};
     use crate::platform::ipc::Endpoint;
-    use crate::testing::{SOCKET, unusable_socket};
+    use crate::testing::{REFERENCE, SOCKET, unusable_socket};
 
     /// Arguments for `op-cache daemon` that set every setting but
     /// `--lock-memory`, each followed by its value.
@@ -103,13 +135,30 @@ mod tests {
         "5",
     ];
 
-    /// What `op-cache daemon` makes of `args`.
-    fn parse_daemon<S: Into<OsString> + Clone>(args: &[S]) -> Result<DaemonArgs, clap::Error> {
-        let args = [OsString::from("op-cache"), OsString::from("daemon")]
+    /// What `op-cache <subcommand>` makes of `args`.
+    fn parse<S: Into<OsString> + Clone>(
+        subcommand: &str,
+        args: &[S],
+    ) -> Result<Command, clap::Error> {
+        let args = [OsString::from("op-cache"), OsString::from(subcommand)]
             .into_iter()
             .chain(args.iter().cloned().map(Into::into));
-        match Cli::try_parse_from(args)?.command {
+        Ok(Cli::try_parse_from(args)?.command)
+    }
+
+    /// What `op-cache daemon` makes of `args`.
+    fn parse_daemon<S: Into<OsString> + Clone>(args: &[S]) -> Result<DaemonArgs, clap::Error> {
+        match parse("daemon", args)? {
             Command::Daemon(args) => Ok(args),
+            command => panic!("not the daemon: {command:?}"),
+        }
+    }
+
+    /// What `op-cache read` makes of `args`.
+    fn parse_read<S: Into<OsString> + Clone>(args: &[S]) -> Result<ReadArgs, clap::Error> {
+        match parse("read", args)? {
+            Command::Read(args) => Ok(args),
+            command => panic!("not read: {command:?}"),
         }
     }
 
@@ -209,5 +258,52 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("daemon")),
             "{help}"
         );
+    }
+
+    #[test]
+    fn reference_and_account_are_read() {
+        let args = parse_read(&[REFERENCE, "--account", "team"]).unwrap();
+        assert_eq!(args.reference.as_str(), REFERENCE);
+        assert_eq!(args.account, Some("team".into()));
+
+        let args = parse_read(&[REFERENCE]).unwrap();
+        assert_eq!(args.account, None);
+    }
+
+    #[test]
+    fn reference_that_isnt_one_is_refused() {
+        let error = parse_read(&["vault/item/field"]).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+        assert!(
+            error.to_string().contains(r#"must start with "op://""#),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn empty_account_is_refused() {
+        let error = parse_read(&[REFERENCE, "--account="]).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+        assert!(
+            error.to_string().contains("the account can't be empty"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_account_is_kept_as_given() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let account = OsString::from_vec(b"te\xffam".to_vec());
+        let args = [
+            OsString::from(REFERENCE),
+            "--account".into(),
+            account.clone(),
+        ];
+
+        assert_eq!(parse_read(&args).unwrap().account, Some(account));
     }
 }

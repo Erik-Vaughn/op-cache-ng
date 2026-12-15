@@ -356,9 +356,6 @@ mod tests {
         }
     }
 
-    // The `else` arm is unreachable while `Command` has only the `daemon`
-    // variant, and needed once it has more.
-    #[allow(irrefutable_let_patterns)]
     #[test]
     fn daemon_args_give_the_daemon_the_configs_settings() {
         let temp = tempfile::tempdir().unwrap();

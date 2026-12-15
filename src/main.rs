@@ -3,6 +3,7 @@
 mod cli;
 #[allow(dead_code)]
 mod client;
+mod commands;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
@@ -34,6 +35,8 @@ use daemon::log::log;
 
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::Read(args) => commands::run(|config| commands::read::run(config, args)),
+        Command::Stop => commands::run(commands::stop::run),
         Command::Daemon(args) => run_daemon(args),
     }
 }

@@ -1,0 +1,160 @@
+//! The commands a user runs. Each loads the config and runs on a runtime of
+//! its own. What went wrong is reported on stderr as one line that starts
+//! with `op-cache: `, and the command exits with 1. A warning is reported the
+//! same way, but the command still succeeds.
+
+pub mod read;
+pub mod stop;
+
+use std::env;
+use std::ffi::OsStr;
+use std::fmt;
+use std::future::Future;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use crate::client::session::{self, Session};
+use crate::client::{launch, resolve};
+use crate::config::{self, Config};
+use crate::reference::Reference;
+use crate::secret::Secret;
+
+/// What a command says when no daemon is running.
+const NOT_RUNNING: &str = "daemon not running";
+
+/// Run `command` with the config, and report how it went.
+pub fn run<F, Fut>(command: F) -> ExitCode
+where
+    F: FnOnce(Config) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let result = match load_and_run(command) {
+        Err(Error::NotRunning) => print_not_running(),
+        result => result,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Load the config, reporting its warning if it has one, and run `command`
+/// with it on a runtime that's dropped before this returns.
+fn load_and_run<F, Fut, T>(command: F) -> Result<T, Error>
+where
+    F: FnOnce(Config) -> Fut,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let (config, warning) = config::load().map_err(Error::Config)?;
+    if let Some(warning) = warning {
+        report(&warning);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(Error::Runtime)?;
+    runtime.block_on(command(config))
+}
+
+/// A session with the daemon, or `None` when nothing is listening where it
+/// should be. This never starts a daemon, since a command that reads no
+/// secret has nothing for one to do.
+async fn running_daemon(config: &Config) -> Result<Option<Session>, Error> {
+    Session::try_open(&config.daemon.endpoint)
+        .await
+        .map_err(Error::Session)
+}
+
+/// A session with the daemon, for a command that has nothing to do without
+/// one. When nothing is listening this fails with `Error::NotRunning`, which
+/// `run` answers by printing that the daemon isn't running and succeeding.
+async fn require_daemon(config: &Config) -> Result<Session, Error> {
+    running_daemon(config).await?.ok_or(Error::NotRunning)
+}
+
+/// Return the secret for each of `references`, in the same order, from the
+/// cache when it's there. When the cache can't be used, the reason is
+/// reported as a warning.
+async fn resolve_references(
+    config: &Config,
+    references: &[Reference],
+    account: Option<&OsStr>,
+) -> Result<Vec<Secret>, Error> {
+    let exe = env::current_exe().map_err(Error::Exe)?;
+    let resolved = resolve::resolve(&exe, config, references, account)
+        .await
+        .map_err(Error::Resolve)?;
+    if let Some(warning) = &resolved.warning {
+        report(warning);
+    }
+    Ok(resolved.secrets)
+}
+
+/// Report `message` on stderr. A stderr that can't be written to leaves
+/// nowhere to report it, so that's ignored.
+fn report(message: &dyn fmt::Display) {
+    let _ = writeln!(io::stderr(), "op-cache: {message}");
+}
+
+/// Write `bytes` to stdout as they are, and flush them.
+fn print(bytes: &[u8]) -> Result<(), Error> {
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(bytes)
+        .and_then(|()| stdout.flush())
+        .map_err(Error::Output)
+}
+
+/// Print `NOT_RUNNING` as a line, as a command that reads no secret does when
+/// no daemon is running.
+fn print_not_running() -> Result<(), Error> {
+    print(format!("{NOT_RUNNING}\n").as_bytes())
+}
+
+/// Why a command failed.
+#[derive(Debug)]
+pub enum Error {
+    /// The config can't be used.
+    Config(config::Error),
+    /// The runtime the command runs on couldn't be built.
+    Runtime(io::Error),
+    /// The path of the op-cache program, which the daemon is started from,
+    /// couldn't be found.
+    Exe(io::Error),
+    /// The secrets couldn't be read.
+    Resolve(resolve::Error),
+    /// The daemon couldn't be reached, or didn't answer as it should.
+    Session(session::Error),
+    /// No daemon is running. This isn't a failure: `run` prints that and
+    /// succeeds.
+    NotRunning,
+    /// The daemon couldn't be stopped.
+    Stop(launch::Error),
+    /// What the command prints couldn't be written to stdout.
+    Output(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => write!(f, "{error}"),
+            Self::Runtime(error) => write!(f, "couldn't start the runtime: {error}"),
+            Self::Exe(error) => {
+                write!(
+                    f,
+                    "can't find the op-cache program to start the daemon from: {error}"
+                )
+            }
+            Self::Resolve(error) => write!(f, "{error}"),
+            Self::Session(error) => write!(f, "{error}"),
+            Self::NotRunning => write!(f, "{NOT_RUNNING}"),
+            Self::Stop(error) => write!(f, "{error}"),
+            Self::Output(error) => write!(f, "couldn't write to stdout: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
