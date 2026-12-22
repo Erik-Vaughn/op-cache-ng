@@ -8,7 +8,7 @@ use std::process;
 
 use crate::cli::FileMode;
 use crate::commands::{Error, report};
-use crate::platform::fs::{keep_access, replace};
+use crate::platform::fs::{allow_keep_access, keep_access, replace};
 
 /// How many names are tried for a temporary file before giving up.
 const TEMP_ATTEMPTS: u32 = 100;
@@ -216,18 +216,17 @@ fn replace_contents(
     if !old.is_file() {
         return fill(&mut file);
     }
-    drop(file);
-
     // The file a link leads to is the one replaced, so the link stays.
     let target = fs::canonicalize(path)?;
-    let (temp, mut file) = create_temp(&target).map_err(temp_error)?;
+    let (temp, mut new) = create_temp(&target).map_err(temp_error)?;
     let unfinished = Unfinished(Some(temp.clone()));
     // Before the secrets are written, so they're never more exposed than in
     // the file they're going to.
-    keep_access(&file, &old)?;
-    fill(&mut file)?;
-    file.sync_all()?;
+    keep_access(&new, &file, &old)?;
     drop(file);
+    fill(&mut new)?;
+    new.sync_all()?;
+    drop(new);
     let leftover = replace(&temp, &target)?;
     unfinished.keep();
     if let Some((backup, error)) = leftover {
@@ -245,7 +244,9 @@ fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
     let mut attempt = 0;
     loop {
         let temp = target.with_file_name(format!(".op-cache-{}-{attempt}.tmp", process::id()));
-        match options(FileMode(0o600)).create_new(true).open(&temp) {
+        let mut options = options(FileMode(0o600));
+        allow_keep_access(&mut options);
+        match options.create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error)
                 if error.kind() == io::ErrorKind::AlreadyExists && attempt < TEMP_ATTEMPTS =>

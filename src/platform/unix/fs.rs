@@ -3,7 +3,7 @@
 
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
@@ -70,19 +70,56 @@ fn dir_problem(
     }
 }
 
-/// Give `new` the owner, group and permissions of the file `old` describes,
-/// which `new` is to replace.
-pub fn keep_access(new: &File, old: &Metadata) -> io::Result<()> {
-    let meta = new.metadata()?;
-    if (meta.uid(), meta.gid()) != (old.uid(), old.gid()) {
-        fchown(new, Some(old.uid()), Some(old.gid())).map_err(|error| {
+/// Give `new` the owner, group, ACL and permissions of `old`, which it's to
+/// replace. `meta` is the metadata of `old`.
+pub fn keep_access(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
+    let new_meta = new.metadata()?;
+    if (new_meta.uid(), new_meta.gid()) != (meta.uid(), meta.gid()) {
+        fchown(new, Some(meta.uid()), Some(meta.gid())).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("can't keep its owner and group: {error}"),
             )
         })?;
     }
-    new.set_permissions(Permissions::from_mode(old.mode() & 0o777))
+    keep_acl(new, old)?;
+    new.set_permissions(Permissions::from_mode(meta.mode() & 0o777))
+}
+
+/// Unix needs no special access to change a file's permissions.
+pub fn allow_keep_access(_options: &mut OpenOptions) {}
+
+/// Give `new` the access ACL of `old`, or none if `old` has none.
+fn keep_acl(new: &File, old: &File) -> io::Result<()> {
+    let name = c"system.posix_acl_access".as_ptr();
+    let done = |status: libc::c_int| match status {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    };
+    // The largest value an attribute can have.
+    let mut acl = vec![0_u8; 65536];
+    // SAFETY: the file is open, `name` is NUL-terminated and `acl` is writable
+    // for its length.
+    let len = unsafe { libc::fgetxattr(old.as_raw_fd(), name, acl.as_mut_ptr().cast(), acl.len()) };
+    let kept = match usize::try_from(len) {
+        // SAFETY: as above, and `len` bytes of `acl` were filled in.
+        Ok(len) => {
+            done(unsafe { libc::fsetxattr(new.as_raw_fd(), name, acl.as_ptr().cast(), len, 0) })
+        }
+        Err(_) => match io::Error::last_os_error() {
+            // SAFETY: the file is open and `name` is NUL-terminated.
+            error if error.raw_os_error() == Some(libc::ENODATA) => {
+                done(unsafe { libc::fremovexattr(new.as_raw_fd(), name) })
+            }
+            error => Err(error),
+        },
+    };
+    match kept {
+        // There's no ACL to remove, or the filesystem has none.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) => Ok(()),
+        kept => kept
+            .map_err(|error| io::Error::new(error.kind(), format!("can't keep its ACL: {error}"))),
+    }
 }
 
 /// Move the file at `new` to `target`, in place of what's there. This leaves
@@ -252,6 +289,42 @@ mod tests {
 
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "x");
+    }
+
+    /// Needs `setfacl` and `getfacl`, from the `acl` package.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacement_has_the_old_acl_or_none() {
+        use std::path::Path;
+        use std::process::Command;
+
+        use super::keep_access;
+
+        let run = |program: &str, args: &[&str], path: &Path| {
+            let output = Command::new(program).args(args).arg(path).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let acl = |path: &Path| run("getfacl", &["--omit-header", "--absolute-names"], path);
+        let temp = dir_with_mode(0o700);
+        let (plain, listed) = (temp.path().join("plain"), temp.path().join("listed"));
+        for path in [&plain, &listed] {
+            fs::write(path, "old").unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o640)).unwrap();
+        }
+        run("setfacl", &["-m", "u:65534:rw,g::-"], &listed);
+        // Files made from here on get an ACL from the folder.
+        run("setfacl", &["-d", "-m", "u:65534:rw"], temp.path());
+
+        for old_path in [&plain, &listed] {
+            let new_path = old_path.with_extension("new");
+            let new = fs::File::create_new(&new_path).unwrap();
+            let old = fs::File::open(old_path).unwrap();
+
+            keep_access(&new, &old, &old.metadata().unwrap()).unwrap();
+
+            assert_eq!(acl(&new_path), acl(old_path));
+        }
     }
 
     #[test]

@@ -10,15 +10,17 @@ use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
-use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, GENERIC_WRITE};
+use windows_sys::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
-    OWNER_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReplaceFileW,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReplaceFileW, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -187,10 +189,57 @@ fn grants_only(path: &Path, user: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Nothing to do: `replace` gives the new file the access list of the one it
-/// replaces.
-pub fn keep_access(_new: &File, _old: &fs::Metadata) -> io::Result<()> {
-    Ok(())
+/// Let `keep_access` change the access list of a file opened with `options`.
+pub fn allow_keep_access(options: &mut OpenOptions) {
+    options.access_mode(GENERIC_WRITE | WRITE_DAC);
+}
+
+/// Give `new` the access list of `old`, which it's to replace. `replace` does
+/// so too, but only once `new` has been written.
+pub fn keep_access(new: &File, old: &File, _meta: &fs::Metadata) -> io::Result<()> {
+    let failed = |error: io::Error| {
+        io::Error::new(error.kind(), format!("can't keep its access list: {error}"))
+    };
+    let mut dacl: *mut ACL = ptr::null_mut();
+    // `dacl` points into the descriptor, so it's kept until this returns.
+    let _descriptor = security_info(|descriptor| {
+        // SAFETY: the handle is open and the out-pointers are writable.
+        unsafe {
+            GetSecurityInfo(
+                old.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                descriptor,
+            )
+        }
+    })
+    .map_err(failed)?;
+    // Without an access list everyone has full access, so there's nothing to
+    // restrict.
+    if dacl.is_null() {
+        return Ok(());
+    }
+    // SAFETY: the handle is open, and `dacl` is valid while `_descriptor` lives.
+    let status = unsafe {
+        SetSecurityInfo(
+            new.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(failed(io::Error::from_raw_os_error(status.cast_signed())))
+    }
 }
 
 /// Move the closed file at `new` to `target`, in place of the file there,
@@ -326,10 +375,14 @@ impl AsHandle for PrivateFile {
 #[cfg(test)]
 mod tests {
     use std::env;
+    use std::fs::OpenOptions;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{check_private_dir, config_dir, create_dir_with_sddl};
+    use super::{
+        allow_keep_access, check_private_dir, config_dir, create_dir_with_sddl, grants_only,
+        keep_access, replace,
+    };
     use crate::platform::tests::assert_refused;
     use crate::platform::windows::current_user_sid;
 
@@ -397,6 +450,33 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
 
         assert_refused(check_private_dir(&link), "it's a link or junction");
+    }
+
+    #[test]
+    fn replacement_has_the_old_access_list_before_it_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = current_user_sid().unwrap();
+        let (private, shared) = (temp.path().join("private"), temp.path().join("shared"));
+        create_dir_with_dacl(&private, &format!("P(A;OICI;FA;;;{sid})"));
+        create_dir_with_dacl(&shared, &format!("P(A;OICI;FA;;;{sid})(A;OICI;FR;;;BU)"));
+        // A file moved into a folder keeps the access list it had.
+        let target = shared.join("out");
+        std::fs::write(private.join("out"), "old").unwrap();
+        std::fs::rename(private.join("out"), &target).unwrap();
+        let old = OpenOptions::new().write(true).open(&target).unwrap();
+        let path = shared.join("new.tmp");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        allow_keep_access(&mut options);
+        let new = options.open(&path).unwrap();
+        assert!(!grants_only(&path, &sid).unwrap());
+
+        keep_access(&new, &old, &old.metadata().unwrap()).unwrap();
+
+        assert!(grants_only(&path, &sid).unwrap());
+        drop((new, old));
+        replace(&path, &target).unwrap();
+        assert!(grants_only(&target, &sid).unwrap());
     }
 
     #[test]

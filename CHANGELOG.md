@@ -5,6 +5,8 @@
 ### Fixed
 
 - On Windows, a failed `inject --force` says where the old file's contents are when it can't move them back, and a successful one warns when it can't remove its `.op-cache-*.old` copy.
+- On Windows, `inject --force` gives the temporary file the old file's access list before writing secrets to it, not only when it moves it into place.
+- On Linux, `inject --force` keeps the old file's ACL, so the new file no longer gives the group more access than the old one did.
 
 ## 0.3.0
 
