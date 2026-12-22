@@ -31,7 +31,7 @@ pub use io::{read_frame, write_frame};
 
 /// The protocol version this build speaks. It changes whenever an encoding
 /// does, other than the four that never change.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// This build's version, sent in `Hello` and `Welcome` so a mismatch can be
 /// reported.
@@ -44,6 +44,7 @@ const STORE: u8 = 3;
 const STATS: u8 = 4;
 const CLEAR: u8 = 5;
 const SHUTDOWN: u8 = 6;
+const FORGET: u8 = 7;
 
 // The byte before each entry in `Values`: whether a value follows.
 const MISS: u8 = 0;
@@ -65,6 +66,8 @@ pub enum Request<'a> {
     Stats,
     /// Ask the daemon to drop every cached value.
     Clear,
+    /// Ask the daemon to drop the values cached under `keys`.
+    Forget { keys: Vec<Key> },
     /// Ask the daemon to exit.
     Shutdown,
 }
@@ -97,6 +100,13 @@ impl<'a> Request<'a> {
             Self::Stats => writer.put_u8(STATS),
             Self::Clear => writer.put_u8(CLEAR),
             Self::Shutdown => writer.put_u8(SHUTDOWN),
+            Self::Forget { keys } => {
+                writer.put_u8(FORGET);
+                writer.put_length(keys.len());
+                for key in keys {
+                    writer.put_key(key);
+                }
+            }
         })
     }
 
@@ -120,6 +130,9 @@ impl<'a> Request<'a> {
             STATS => Self::Stats,
             CLEAR => Self::Clear,
             SHUTDOWN => Self::Shutdown,
+            FORGET => Self::Forget {
+                keys: reader.read_list(Key::LEN, Reader::read_key)?,
+            },
             tag => return Err(Error::UnknownTag(tag)),
         };
         reader.finish()?;
@@ -163,6 +176,8 @@ pub enum Response<'a> {
     Stats(Stats),
     /// Answer `Clear` once the cache is empty.
     Cleared,
+    /// Answer `Forget` once the values are dropped.
+    Forgotten,
     /// Answer `Shutdown` before the daemon exits.
     ShuttingDown,
 }
@@ -205,6 +220,7 @@ impl<'a> Response<'a> {
             }
             Self::Cleared => writer.put_u8(CLEAR),
             Self::ShuttingDown => writer.put_u8(SHUTDOWN),
+            Self::Forgotten => writer.put_u8(FORGET),
         })
     }
 
@@ -235,6 +251,7 @@ impl<'a> Response<'a> {
             }),
             CLEAR => Self::Cleared,
             SHUTDOWN => Self::ShuttingDown,
+            FORGET => Self::Forgotten,
             tag => return Err(Error::UnknownTag(tag)),
         };
         reader.finish()?;
@@ -379,6 +396,8 @@ mod tests {
             Request::Stats,
             Request::Clear,
             Request::Shutdown,
+            Request::Forget { keys: vec![] },
+            Request::Forget { keys: vec![A, B] },
         ]
     }
 
@@ -407,6 +426,7 @@ mod tests {
             }),
             Response::Cleared,
             Response::ShuttingDown,
+            Response::Forgotten,
         ]
     }
 
@@ -535,6 +555,13 @@ mod tests {
         );
 
         assert_eq!(*Response::Stored.encode().unwrap(), [0, 0, 0, 1, 3]);
+
+        let forget = Request::Forget { keys: vec![A] };
+        assert_eq!(
+            *forget.encode().unwrap(),
+            [&[0, 0, 0, 37, 7, 0, 0, 0, 1][..], &[0xaa; 32]].concat()
+        );
+        assert_eq!(*Response::Forgotten.encode().unwrap(), [0, 0, 0, 1, 7]);
     }
 
     #[test]
@@ -630,7 +657,7 @@ mod tests {
 
     #[test]
     fn unknown_tags_are_rejected() {
-        for tag in [0, 7, 255] {
+        for tag in [0, 8, 255] {
             assert_eq!(Request::decode(&[tag]), Err(Error::UnknownTag(tag)));
             assert_eq!(Response::decode(&[tag]), Err(Error::UnknownTag(tag)));
         }

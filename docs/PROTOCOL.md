@@ -1,6 +1,6 @@
 # Protocol
 
-How the `op-cache` client and its daemon talk to each other. This is protocol version 1, which op-cache-ng 0.1.0 speaks. Only op-cache uses it, and it can change between releases (see [Versions](#versions)). op-cache 0.x speaks a different protocol on a different socket or pipe, so it never talks to this one.
+How the `op-cache` client and its daemon talk to each other. This is protocol version 2. Only op-cache uses it, and it can change between releases (see [Versions](#versions)). op-cache 0.x speaks a different protocol on a different socket or pipe, so it never talks to this one.
 
 ## Connections
 
@@ -17,7 +17,8 @@ A command opens one connection and sends every request over it:
 
 | Command | Requests after `Hello` |
 |---|---|
-| `read`, `run` | `Lookup`, then `Store` if `op` read anything that can be cached |
+| `read`, `run`, `inject` | `Lookup`, then `Store` if `op` read anything that can be cached |
+| `read`, `run`, `inject` with `--refresh` | `Forget`, then `Store` if `op` read anything that can be cached |
 | `status` | none |
 | `stats` | `Stats` |
 | `clear` | `Clear` |
@@ -59,6 +60,7 @@ Secret values are `bytes`, kept exactly as they are, whether empty, holding NUL 
 | 4 | `Stats` | `Stats` |
 | 5 | `Clear` | `Cleared` |
 | 6 | `Shutdown` | `ShuttingDown` |
+| 7 | `Forget` | `Forgotten` |
 
 The examples show whole frames in hex, header first. `aa…` stands for a key of 32 `aa` bytes.
 
@@ -68,7 +70,7 @@ Every connection starts with `Hello`, and the daemon answers it with `Welcome` w
 
 | `Hello` field | Type | Holds |
 |---|---|---|
-| protocol | `u32` | the client's protocol version, 1 |
+| protocol | `u32` | the client's protocol version, 2 |
 | build | `string` | the client's op-cache version, such as `0.1.0` |
 
 | `Welcome` field | Type | Holds |
@@ -167,6 +169,24 @@ Neither has fields. The daemon answers `ShuttingDown`. Then it closes every othe
 ```
 Shutdown       00 00 00 01  06
 ShuttingDown   00 00 00 01  06
+```
+
+### `Forget` and `Forgotten`
+
+| `Forget` field | Type | Holds |
+|---|---|---|
+| keys | `list<key>` | the keys whose values to drop |
+
+`Forgotten` has no fields.
+
+The daemon drops the value under each key that has one, which wipes it, and answers `Forgotten`. The hit and miss counts stay as they are. A client sends it before `op` reads the secrets again, so an old value isn't served if reading or storing the new one fails.
+
+```
+Forget { keys: [aa…] }
+00 00 00 25  07  00 00 00 01  aa…
+
+Forgotten
+00 00 00 01  07
 ```
 
 ## Versions

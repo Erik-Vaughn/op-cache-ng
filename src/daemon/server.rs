@@ -244,6 +244,10 @@ async fn converse(stream: &mut ServerStream, cache: &Mutex<Cache>) -> Result<End
                 lock(cache).clear();
                 Response::Cleared.encode()?
             }
+            Request::Forget { keys } => {
+                lock(cache).forget(&keys);
+                Response::Forgotten.encode()?
+            }
         };
         write_frame(stream, &response).await?;
     }

@@ -179,6 +179,14 @@ impl Cache {
         self.entries.insert(key, entry);
     }
 
+    /// Drop the value under each of `keys` that has one. The hit and miss
+    /// counts stay as they are.
+    pub fn forget(&mut self, keys: &[Key]) {
+        for key in keys {
+            self.remove(key);
+        }
+    }
+
     /// Remove every entry whose TTL has passed, so an expired value can be
     /// wiped without waiting for its key to be looked up again.
     pub fn remove_expired(&mut self, now: Now) {
@@ -374,6 +382,22 @@ mod tests {
 
         assert_eq!(lookup(&mut cache, &[1], now), [hit(V2)]);
         assert_eq!(stored(&cache), [1]);
+    }
+
+    #[test]
+    fn forget_drops_only_the_keys_given_and_keeps_the_counts() {
+        let now = Now::get();
+        let mut cache = Cache::new(Duration::from_secs(60), 10);
+        cache.store(key(1), Secret::copy_from_slice(b"one"), now);
+        cache.store(key(2), Secret::copy_from_slice(b"two"), now);
+        cache.lookup(&[key(1), key(3)], now, |_| true);
+
+        cache.forget(&[key(1), key(3)]);
+
+        assert_bytes_match(&cache);
+        assert!(!cache.entries.contains_key(&key(1)));
+        assert!(cache.entries.contains_key(&key(2)));
+        assert_eq!((cache.hits, cache.misses), (1, 1));
     }
 
     #[test]

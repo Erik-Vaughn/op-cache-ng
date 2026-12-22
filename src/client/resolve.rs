@@ -44,8 +44,9 @@ pub struct Resolved {
 /// `op` fails, the values it read are still stored, so they needn't be read
 /// again, and the error of the first failed reference is returned.
 ///
-/// With [`Cache::Refresh`], no value is looked up: `op` reads every value, and
-/// what it read replaces what the cache had. With [`Cache::Bypass`], no value
+/// With [`Cache::Refresh`], the cached values are dropped before `op` runs, so
+/// none of them is served again even if `op` or storing fails. `op` reads
+/// every value, and what it read is stored. With [`Cache::Bypass`], no value
 /// is looked up or stored: `op` reads every value, and no session is opened
 /// and no daemon is started.
 ///
@@ -69,7 +70,15 @@ pub async fn resolve(
     } else {
         match look_up(exe, config, &keys, cache == Cache::Refresh).await {
             Ok((session, cached)) => (Some(session), cached, None),
-            Err(error) => (None, misses(), Some(fall_back(error)?)),
+            Err(error) => {
+                let warning = match fall_back(error)? {
+                    Warning::Unavailable(error) if cache == Cache::Refresh => {
+                        Warning::NotRefreshed(error)
+                    }
+                    warning => warning,
+                };
+                (None, misses(), Some(warning))
+            }
         }
     };
 
@@ -117,7 +126,7 @@ pub async fn resolve(
 pub enum Cache {
     /// Take cached values, and store what `op` reads.
     Use,
-    /// Have `op` read every value, and store what it read over what's cached.
+    /// Drop what's cached, have `op` read every value, and store what it read.
     Refresh,
     /// Have `op` read every value, without the cache or the daemon.
     Bypass,
@@ -201,8 +210,8 @@ fn keys(references: &[Reference], account: Option<&OsStr>) -> Vec<Option<Key>> {
 /// Open a session with the daemon, as [`launch::open`] does, starting one if
 /// none is listening, and look up every key there is in one request. Return the
 /// session and, for each of `keys`, the cached value, or `None` when the
-/// cache has none or there's no key. With `refresh`, nothing is looked up, so
-/// every value is `None`.
+/// cache has none or there's no key. With `refresh`, the daemon is told to
+/// drop the values instead of being asked for them, so every value is `None`.
 async fn look_up(
     exe: &Path,
     config: &Config,
@@ -210,10 +219,15 @@ async fn look_up(
     refresh: bool,
 ) -> Result<(Session, Vec<Option<Secret>>), launch::Error> {
     let mut session = launch::open(exe, config).await?;
+    let present: Vec<Key> = keys.iter().flatten().copied().collect();
     if refresh {
+        // Before `op` runs, so no old value outlives a refresh that fails.
+        session
+            .forget(&present)
+            .await
+            .map_err(launch::Error::Session)?;
         return Ok((session, keys.iter().map(|_| None).collect()));
     }
-    let present: Vec<Key> = keys.iter().flatten().copied().collect();
     let mut found = session
         .lookup(&present)
         .await
@@ -270,6 +284,9 @@ fn fall_back(error: launch::Error) -> Result<Warning, Error> {
 pub enum Warning {
     /// The cache couldn't be used, so `op` read every value.
     Unavailable(launch::Error),
+    /// As [`Unavailable`](Self::Unavailable), for a refresh, which then may
+    /// have left the old values cached.
+    NotRefreshed(launch::Error),
     /// What `op` read couldn't be stored, so the next read runs `op` again.
     NotStored(session::Error),
 }
@@ -280,6 +297,11 @@ impl fmt::Display for Warning {
             Self::Unavailable(error) => write!(
                 f,
                 "couldn't use the cache, so op read the secrets directly: {error}"
+            ),
+            Self::NotRefreshed(error) => write!(
+                f,
+                "couldn't use the cache, so op read the secrets directly: {error}. \
+                 The cache may still hold old values, so run `op-cache clear` before the next read"
             ),
             Self::NotStored(error) => write!(f, "couldn't cache what op read: {error}"),
         }

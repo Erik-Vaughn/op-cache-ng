@@ -578,6 +578,41 @@ fn read_with_refresh_has_op_read_again_and_caches_the_new_value() {
     assert!(stats.contains('1'), "{stats}");
 }
 
+/// A value too large for one message can't be stored, and the value it was
+/// to replace must not be served afterwards.
+#[test]
+fn refresh_that_cant_store_leaves_no_old_value() {
+    let sandbox = Sandbox::with_op(&file_op());
+    sandbox.set_secret(b"old");
+    assert_eq!(sandbox.run(&["read", REFERENCE]).stdout, b"old");
+    let large = vec![b'x'; 11 * 1024 * 1024];
+    sandbox.set_secret(&large);
+
+    let refreshed = sandbox.run(&["read", "--refresh", REFERENCE]);
+    sandbox.set_secret(b"new");
+
+    assert!(refreshed.status.success(), "{:?}", refreshed.status);
+    assert!(refreshed.stdout == large);
+    let stderr = String::from_utf8_lossy(&refreshed.stderr);
+    assert!(stderr.contains("couldn't cache"), "{stderr}");
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), "new");
+}
+
+#[test]
+fn refresh_that_op_fails_leaves_no_old_value() {
+    let sandbox = Sandbox::with_op(&file_op());
+    sandbox.set_secret(b"old");
+    assert_eq!(sandbox.run(&["read", REFERENCE]).stdout, b"old");
+    // `op` fails while there's no file to print.
+    fs::remove_file(sandbox.dir.path().join("secret")).unwrap();
+
+    let refreshed = sandbox.run(&["read", "--refresh", REFERENCE]);
+    sandbox.set_secret(b"new");
+
+    assert!(!refreshed.status.success(), "{refreshed:?}");
+    assert_eq!(sandbox.stdout(&["read", REFERENCE]), "new");
+}
+
 #[test]
 fn refresh_and_no_cache_are_refused_together() {
     let sandbox = Sandbox::new();
@@ -600,6 +635,19 @@ fn read_falls_back_to_op_when_the_cache_cant_be_used() {
     assert_eq!(output.stdout, SECRET.as_bytes());
     assert_fell_back(output.stderr);
     assert_eq!(sandbox.op_calls(), 1);
+}
+
+#[test]
+fn refresh_that_cant_use_the_cache_says_old_values_may_remain() {
+    let sandbox = Sandbox::new();
+    sandbox.block_daemon();
+
+    let output = sandbox.run(&["read", "--refresh", REFERENCE]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, SECRET.as_bytes());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("op-cache clear"), "{stderr}");
 }
 
 #[test]

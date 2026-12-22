@@ -73,7 +73,7 @@ op-cache stop
 
 `--no-cache`, for `read` and `run`, has `op` read every secret and neither looks in the cache nor stores what `op` read: no daemon is contacted or started. A secret already cached stays there until it expires or `op-cache clear` drops it, so after changing a secret, `op-cache clear` makes the next read without `--no-cache` read it again.
 
-`--refresh`, for `read`, `run` and `inject`, has `op` read every secret without looking in the cache, and stores what it read in place of the cached value. Use it after changing a secret to update just the secrets you name, where `op-cache clear` drops all of them. It uses the daemon, so it can't be combined with `--no-cache`.
+`--refresh`, for `read`, `run` and `inject`, drops the cached values of the secrets you name, has `op` read them and caches what it read. When `op` or caching then fails, the old value is still gone, so the next read runs `op` again. Use it after changing a secret to update just the secrets you name, where `op-cache clear` drops all of them. It uses the daemon, so it can't be combined with `--no-cache`.
 
 `read` prints the secret's exact bytes and nothing after them, like `op read --no-newline`. If you need a trailing newline, use `op-cache read op://vault/item/field && echo`.
 

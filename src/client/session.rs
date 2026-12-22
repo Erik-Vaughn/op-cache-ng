@@ -172,6 +172,17 @@ impl Session {
         .await
     }
 
+    /// Ask the daemon to drop the values cached under `keys`.
+    pub async fn forget(&mut self, keys: &[Key]) -> Result<(), Error> {
+        let request = Request::Forget {
+            keys: keys.to_vec(),
+        };
+        self.request(&request, |response| {
+            matches!(response, Response::Forgotten).then_some(Ok(()))
+        })
+        .await
+    }
+
     /// Ask the daemon to stop, and wait for it to say it will. A daemon of
     /// any protocol takes this request.
     pub async fn shutdown(mut self) -> Result<(), Error> {
@@ -254,6 +265,7 @@ pub(crate) fn request_name(request: &Request<'_>) -> &'static str {
         Request::Store { .. } => "Store",
         Request::Stats => "Stats",
         Request::Clear => "Clear",
+        Request::Forget { .. } => "Forget",
         Request::Shutdown => "Shutdown",
     }
 }
@@ -265,6 +277,7 @@ fn response_name(response: &Response<'_>) -> &'static str {
         Response::Stored => "Stored",
         Response::Stats(_) => "Stats",
         Response::Cleared => "Cleared",
+        Response::Forgotten => "Forgotten",
         Response::ShuttingDown => "ShuttingDown",
     }
 }
