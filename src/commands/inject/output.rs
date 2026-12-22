@@ -17,8 +17,10 @@ const TEMP_ATTEMPTS: u32 = 100;
 const MAX_LINKS: u32 = 40;
 
 /// Fail if [`write`] is bound to: without `force`, when something is at
-/// `path`, a symlink that leads nowhere included, and when the folder the file
-/// goes in isn't there. `write` can still fail after this passes.
+/// `path`, a symlink that leads nowhere included, and otherwise when `path` is
+/// a folder or a file that can't be written to, or a temporary file or a new
+/// one can't be made where it's needed. No file's contents change. `write` can
+/// still fail after this passes.
 pub fn check(path: &Path, force: bool) -> Result<(), Error> {
     if !force && (path.exists() || path.is_symlink()) {
         return Err(Error::OutputExists(path.to_owned()));
@@ -26,15 +28,38 @@ pub fn check(path: &Path, force: bool) -> Result<(), Error> {
     if names_a_descriptor(path) {
         return Ok(());
     }
+    try_write(path).map_err(|error| Error::OutputFile {
+        path: path.to_owned(),
+        error,
+    })
+}
+
+/// Try what writing `path` takes, as far as that can be done without changing
+/// what's there.
+fn try_write(path: &Path) -> io::Result<()> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
+        Ok(metadata) if metadata.is_file() => {
+            OpenOptions::new().write(true).open(path)?;
+            try_temp(&fs::canonicalize(path)?).map_err(temp_error)
+        }
+        // Opening a pipe waits for a reader, so it's left to `write`.
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => try_create(path),
+        // Some Windows devices have no metadata but can be written to.
+        Err(_) => OpenOptions::new().write(true).open(path).map(drop),
+    }
+}
+
+/// Try to make a file where `path`, at which there's none, would have one.
+fn try_create(path: &Path) -> io::Result<()> {
     // A link that leads nowhere has the file made where it points.
     let mut target = path.to_owned();
-    if !path.exists() {
-        for _ in 0..MAX_LINKS {
-            let Ok(next) = fs::read_link(&target) else {
-                break;
-            };
-            target = target.parent().unwrap_or(Path::new("")).join(next);
-        }
+    for _ in 0..MAX_LINKS {
+        let Ok(next) = fs::read_link(&target) else {
+            break;
+        };
+        target = target.parent().unwrap_or(Path::new("")).join(next);
     }
     let Some(parent) = target.parent() else {
         return Ok(());
@@ -44,18 +69,18 @@ pub fn check(path: &Path, force: bool) -> Result<(), Error> {
     } else {
         parent
     };
-    fs::metadata(parent)
-        .and_then(|metadata| {
-            if metadata.is_dir() {
-                Ok(())
-            } else {
-                Err(io::Error::from(io::ErrorKind::NotADirectory))
-            }
-        })
-        .map_err(|error| Error::OutputFile {
-            path: path.to_owned(),
-            error,
-        })
+    if !fs::metadata(parent)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    try_temp(&target)
+}
+
+/// Make a temporary file next to `target` and remove it again. Asking for the
+/// folder's permissions wouldn't say as surely whether a file can be made.
+fn try_temp(target: &Path) -> io::Result<()> {
+    let (temp, file) = create_temp(target)?;
+    drop(file);
+    fs::remove_file(temp)
 }
 
 /// Write the file at `path` with what `fill` puts in it.
@@ -189,7 +214,7 @@ fn replace_contents(
 
     // The file a link leads to is the one replaced, so the link stays.
     let target = fs::canonicalize(path)?;
-    let (temp, mut file) = create_temp(&target)?;
+    let (temp, mut file) = create_temp(&target).map_err(temp_error)?;
     let unfinished = Unfinished(Some(temp.clone()));
     // Before the secrets are written, so they're never more exposed than in
     // the file they're going to.
@@ -214,14 +239,17 @@ fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
             {
                 attempt += 1;
             }
-            Err(error) => {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("can't make a temporary file next to it: {error}"),
-                ));
-            }
+            Err(error) => return Err(error),
         }
     }
+}
+
+/// `error` from [`create_temp`], saying what couldn't be done.
+fn temp_error(error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("can't make a temporary file next to it: {error}"),
+    )
 }
 
 /// Whether `path` stands for a file that's already open, such as

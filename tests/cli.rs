@@ -373,7 +373,7 @@ fn lines(stdout: &[u8]) -> Vec<&str> {
 fn assert_fell_back(stderr: Vec<u8>) {
     assert_one_line(
         stderr,
-        "op-cache: couldn't use the cache, so op read the secrets directly: ",
+        "op-cache: couldn't use the cache, so op was asked for the secrets directly: ",
     );
 }
 
@@ -1610,6 +1610,60 @@ fn inject_checks_where_a_dangling_output_link_leads_before_reading() {
     assert!(output.status.success(), "{output:?}");
     let target = sandbox.dir.path().join("missing/out.txt");
     assert_eq!(fs::read_to_string(target).unwrap(), SECRET);
+}
+
+#[test]
+fn inject_forced_onto_a_folder_fails_before_reading_anything() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.dir.path().join("folder");
+    fs::create_dir(&out).unwrap();
+    let args = ["inject", "--force", "-o", out.to_str().unwrap()];
+    let template = format!("{{{{ {REFERENCE} }}}}");
+
+    let output = sandbox.run_with_stdin(&args, template.as_bytes());
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_one_line(output.stderr, "op-cache: can't write ");
+    assert_eq!(sandbox.op_calls(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_finds_an_output_it_cant_write_before_reading_anything() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let folder = sandbox.dir.path().join("read-only");
+    fs::create_dir(&folder).unwrap();
+    let file = sandbox.dir.path().join("read-only.txt");
+    fs::write(&file, "old").unwrap();
+    let in_folder = folder.join("there.txt");
+    fs::write(&in_folder, "old").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    // Root can write to them anyway.
+    if fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        return;
+    }
+    let new = folder.join("new.txt");
+    let (new, file_arg) = (new.to_str().unwrap(), file.to_str().unwrap());
+    let template = format!("{{{{ {REFERENCE} }}}}");
+
+    for args in [
+        &["inject", "-o", new][..],
+        &["inject", "--force", "-o", new],
+        &["inject", "--force", "-o", in_folder.to_str().unwrap()],
+        &["inject", "--force", "-o", file_arg],
+    ] {
+        let output = sandbox.run_with_stdin(args, template.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_one_line(output.stderr, "op-cache: can't write ");
+    }
+
+    assert_eq!(sandbox.op_calls(), 0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+    // So the sandbox can be removed.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

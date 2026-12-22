@@ -286,10 +286,11 @@ fn fall_back(error: launch::Error) -> Result<Warning, Error> {
     }
 }
 
-/// Why the cache wasn't fully used, though every secret was read.
+/// Why the cache wasn't fully used, whether or not `op` then read
+/// every secret.
 #[derive(Debug)]
 pub enum Warning {
-    /// The cache couldn't be used, so `op` read every value.
+    /// The cache couldn't be used, so `op` was asked for every value.
     Unavailable(launch::Error),
     /// As [`Unavailable`](Self::Unavailable), for a refresh, which then may
     /// have left the old values cached.
@@ -303,11 +304,11 @@ impl fmt::Display for Warning {
         match self {
             Self::Unavailable(error) => write!(
                 f,
-                "couldn't use the cache, so op read the secrets directly: {error}"
+                "couldn't use the cache, so op was asked for the secrets directly: {error}"
             ),
             Self::NotRefreshed(error) => write!(
                 f,
-                "couldn't use the cache, so op read the secrets directly: {error}. \
+                "couldn't use the cache, so op was asked for the secrets directly: {error}. \
                  The cache may still hold old values, so run `op-cache clear` before the next read"
             ),
             Self::NotStored(error) => write!(f, "couldn't cache what op read: {error}"),
@@ -580,7 +581,7 @@ mod tests {
         assert_eq!(values(&resolved), [echoed(FIRST)]);
         assert_eq!(
             resolved.warning.unwrap().to_string(),
-            "couldn't use the cache, so op read the secrets directly: \
+            "couldn't use the cache, so op was asked for the secrets directly: \
              can't find the op-cache program to start the daemon from: no such program"
         );
 
@@ -628,7 +629,7 @@ mod tests {
             );
             assert_eq!(
                 warning.to_string(),
-                "couldn't use the cache, so op read the secrets directly: the daemon closed the connection without answering"
+                "couldn't use the cache, so op was asked for the secrets directly: the daemon closed the connection without answering"
             );
             assert_eq!(received, requests);
         }
@@ -781,8 +782,9 @@ mod tests {
             },
         ];
         for error in unavailable {
-            let message =
-                format!("couldn't use the cache, so op read the secrets directly: {error}");
+            let message = format!(
+                "couldn't use the cache, so op was asked for the secrets directly: {error}"
+            );
             let warning = fall_back(error).unwrap();
             assert!(matches!(warning, Warning::Unavailable(_)), "{warning:?}");
             assert_eq!(warning.to_string(), message);
