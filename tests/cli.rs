@@ -1456,6 +1456,38 @@ fn inject_reads_a_template_file_and_writes_a_private_output_file() {
 
 #[cfg(unix)]
 #[test]
+fn inject_gives_a_new_file_its_mode_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let out = sandbox.dir.path().join("out.txt");
+    let args = ["inject", "--file-mode", "640", "-o", out.to_str().unwrap()];
+    // A shell sets the umask, which in this process would be every test's.
+    let inject = sandbox.command(&args);
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", r#"umask 077 && exec "$@""#, "sh"])
+        .arg(inject.get_program())
+        .args(inject.get_args())
+        .stdin(Stdio::null());
+    for (name, value) in inject.get_envs() {
+        match value {
+            Some(value) => shell.env(name, value),
+            None => shell.env_remove(name),
+        };
+    }
+
+    let output = finish(shell, &args);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn inject_writes_nothing_when_a_secret_cant_be_read() {
     let sandbox = Sandbox::with_op(&echo_op());
     let out = sandbox.dir.path().join("out.txt");

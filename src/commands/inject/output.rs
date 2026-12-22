@@ -106,9 +106,26 @@ fn create(
         Some(path.to_owned())
     };
     let unfinished = Unfinished(made);
+    // Before the secrets are written, so none are if this fails.
+    #[cfg(unix)]
+    add_mode(&file, mode)?;
     fill(&mut file)?;
     file.sync_all()?;
     unfinished.keep();
+    Ok(())
+}
+
+/// Give `file` the permissions in `mode` that the umask took from it.
+#[cfg(unix)]
+fn add_mode(file: &File, mode: FileMode) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Only if some are missing, as a filesystem without permissions of its
+    // own may refuse the change.
+    let current = file.metadata()?.permissions().mode() & 0o7777;
+    if mode.0 & !current != 0 {
+        file.set_permissions(fs::Permissions::from_mode(mode.0))?;
+    }
     Ok(())
 }
 
