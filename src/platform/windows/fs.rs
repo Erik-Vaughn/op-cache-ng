@@ -476,7 +476,11 @@ mod tests {
         assert!(grants_only(&path, &sid).unwrap());
         drop((new, old));
         replace(&path, &target).unwrap();
-        assert!(grants_only(&target, &sid).unwrap());
+        assert!(
+            grants_only(&target, &sid).unwrap(),
+            "{}",
+            String::from_utf8_lossy(&Command::new("icacls").arg(&target).output().unwrap().stdout)
+        );
     }
 
     #[test]
