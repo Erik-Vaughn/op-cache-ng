@@ -522,6 +522,18 @@ fn read_prints_several_secrets_in_order_with_a_newline_between() {
 
 #[cfg(unix)]
 #[test]
+fn read_runs_op_once_for_a_reference_given_twice() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let (a, b) = ("op://v/i/a", "op://v/i/b");
+
+    let stdout = sandbox.stdout(&["read", "--no-cache", a, b, a]);
+
+    assert_eq!(stdout, format!("{a}\n{b}\n{a}"));
+    assert_eq!(sandbox.op_calls(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn read_separator_goes_between_secrets_only() {
     let sandbox = Sandbox::with_op(&echo_op());
     let (a, b) = ("op://v/i/a", "op://v/i/b");
@@ -689,6 +701,26 @@ fn op_failure_is_reported_and_nothing_is_printed() {
         String::from_utf8_lossy(&output.stderr),
         "op-cache: [ERROR] no such item\n"
     );
+}
+
+#[test]
+fn op_failure_keeps_the_warning_that_the_cache_couldnt_be_used() {
+    let sandbox = Sandbox::with_op(&failing_op());
+    sandbox.block_daemon();
+
+    let output = sandbox.run(&["read", REFERENCE]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let [warning, error] = stderr.lines().collect::<Vec<_>>()[..] else {
+        panic!("{stderr}");
+    };
+    assert!(
+        warning.starts_with("op-cache: couldn't use the cache"),
+        "{stderr}"
+    );
+    assert_eq!(error, "op-cache: [ERROR] no such item");
 }
 
 /// op's config file lists the accounts signed in and the one used last, so

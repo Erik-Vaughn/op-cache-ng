@@ -43,7 +43,8 @@ pub struct Resolved {
 /// back as a warning, unless the daemon isn't trusted: then no value is read.
 /// When storing fails, the secrets are still returned, with a warning. When
 /// `op` fails, the values it read are still stored, so they needn't be read
-/// again, and the error of the first failed reference is returned.
+/// again, and the error of the first failed reference is returned, along with
+/// any warning.
 ///
 /// With [`Cache::Refresh`], the cached values are dropped before `op` runs, so
 /// none of them is served again even if `op` or storing fails. `op` reads
@@ -118,7 +119,7 @@ pub async fn resolve(
         }
     }
     match failure {
-        Some(error) => Err(Error::Op(error)),
+        Some(error) => Err(Error::Op(error, warning)),
         None => Ok(Resolved {
             secrets: secrets.into_iter().flatten().collect(),
             warning,
@@ -320,15 +321,16 @@ impl fmt::Display for Warning {
 pub enum Error {
     /// The daemon isn't trusted, so no value was read, not even with `op`.
     Untrusted(Untrusted),
-    /// `op` couldn't read a value.
-    Op(op::Error),
+    /// `op` couldn't read a value. The warning is why the cache wasn't fully
+    /// used, if it wasn't.
+    Op(op::Error, Option<Warning>),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Untrusted(error) => write!(f, "no secret was read: {error}"),
-            Self::Op(error) => write!(f, "{error}"),
+            Self::Op(error, _) => write!(f, "{error}"),
         }
     }
 }
@@ -705,7 +707,7 @@ mod tests {
             .serve(async {
                 let error = test.read(&[FIRST, SECOND]).await.unwrap_err();
                 assert!(
-                    matches!(error, Error::Op(op::Error::Failed { .. })),
+                    matches!(error, Error::Op(op::Error::Failed { .. }, _)),
                     "{error:?}"
                 );
                 // FIRST comes from the cache now, so `op` isn't asked for it.
@@ -726,7 +728,7 @@ mod tests {
             .serve(async {
                 let error = test.read(&[FIRST]).await.unwrap_err();
                 assert!(
-                    matches!(error, Error::Op(op::Error::Failed { .. })),
+                    matches!(error, Error::Op(op::Error::Failed { .. }, _)),
                     "{error:?}"
                 );
                 assert_eq!(error.to_string(), "[ERROR] no such item");

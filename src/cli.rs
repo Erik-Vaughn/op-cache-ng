@@ -65,7 +65,12 @@ pub struct ReadArgs {
     /// What to print between several secrets, where \n, \r, \t, \0 and \\
     /// stand for a newline, a carriage return, a tab, a NUL and a backslash.
     /// The default is a newline. One secret is printed as it is.
-    #[arg(long, value_name = "TEXT", value_parser = parse_separator)]
+    #[arg(
+        long,
+        value_name = "TEXT",
+        value_parser = parse_separator,
+        allow_hyphen_values = true
+    )]
     pub separator: Option<Separator>,
 }
 
@@ -449,6 +454,10 @@ mod tests {
         assert_eq!(args.separator.unwrap().0, "\0, \n\t\r\\é".as_bytes());
 
         assert_eq!(parse_read(&[REFERENCE]).unwrap().separator, None);
+        for dashes in ["-", "--", "---"] {
+            let args = parse_read(&["--separator", dashes, REFERENCE]).unwrap();
+            assert_eq!(args.separator.unwrap().0, dashes.as_bytes());
+        }
         for bad in [r"\x", r"a\"] {
             let error = parse_read(&[REFERENCE, "--separator", bad]).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");

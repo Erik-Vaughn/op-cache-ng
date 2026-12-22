@@ -122,7 +122,13 @@ async fn resolve_references(
     let exe = env::current_exe();
     let resolved = resolve::resolve(exe, config, references, account, cache)
         .await
-        .map_err(Error::Resolve)?;
+        .map_err(|error| {
+            // The warning came before the failure, and may explain it.
+            if let resolve::Error::Op(_, Some(warning)) = &error {
+                report(warning);
+            }
+            Error::Resolve(error)
+        })?;
     if let Some(warning) = &resolved.warning {
         report(warning);
     }
@@ -132,7 +138,18 @@ async fn resolve_references(
 /// Report `message` on stderr. A stderr that can't be written to leaves
 /// nowhere to report it, so that's ignored.
 fn report(message: &dyn fmt::Display) {
-    let _ = writeln!(io::stderr(), "op-cache: {message}");
+    let line = one_line(&message.to_string());
+    let _ = writeln!(io::stderr(), "op-cache: {line}");
+}
+
+/// `text` with its lines joined by spaces, since a message such as one from
+/// `op` can have several.
+fn one_line(text: &str) -> String {
+    text.split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Write `bytes` to stdout as they are, and flush them.
@@ -231,3 +248,17 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line;
+
+    #[test]
+    fn a_message_of_several_lines_is_joined_into_one() {
+        assert_eq!(
+            one_line("[ERROR] one\r\n  two\n\nthree\r"),
+            "[ERROR] one two three"
+        );
+        assert_eq!(one_line("can't read a  b: no"), "can't read a  b: no");
+    }
+}
