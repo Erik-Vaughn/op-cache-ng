@@ -6,7 +6,8 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::Path;
+use std::io;
+use std::path::PathBuf;
 
 use tokio::task::JoinSet;
 
@@ -50,11 +51,15 @@ pub struct Resolved {
 /// is looked up or stored: `op` reads every value, and no session is opened
 /// and no daemon is started.
 ///
+/// `exe` is the result of looking up the op-cache program, which starts the
+/// daemon. When the lookup failed and a daemon has to be started, that's one
+/// more reason the cache can't be used.
+///
 /// The session stays open while `op` runs, which is fine because the daemon
 /// doesn't close idle connections. This may start the daemon, so as with
 /// [`launch::open`], don't start another process while it runs.
 pub async fn resolve(
-    exe: &Path,
+    exe: io::Result<PathBuf>,
     config: &Config,
     references: &[Reference],
     account: Option<&OsStr>,
@@ -213,7 +218,7 @@ fn keys(references: &[Reference], account: Option<&OsStr>) -> Vec<Option<Key>> {
 /// cache has none or there's no key. With `refresh`, the daemon is told to
 /// drop the values instead of being asked for them, so every value is `None`.
 async fn look_up(
-    exe: &Path,
+    exe: io::Result<PathBuf>,
     config: &Config,
     keys: &[Option<Key>],
     refresh: bool,
@@ -270,6 +275,7 @@ fn fall_back(error: launch::Error) -> Result<Warning, Error> {
             | SessionError::OtherProtocol { .. }
             | SessionError::TimedOut,
         )
+        | LaunchError::Exe(_)
         | LaunchError::Dir(_)
         | LaunchError::Log { .. }
         | LaunchError::Launch { .. }
@@ -403,12 +409,23 @@ mod tests {
         /// to start the daemon with isn't there, so a test that starts one
         /// fails.
         async fn read(&self, texts: &[&str]) -> Result<Resolved, Error> {
+            let missing = self.temp.path().join("missing");
+            self.read_with(Ok(missing), texts, Cache::Use).await
+        }
+
+        /// As [`read`](Self::read), with the result of looking up the program
+        /// and the cache mode given.
+        async fn read_with(
+            &self,
+            exe: io::Result<PathBuf>,
+            texts: &[&str],
+            cache: Cache,
+        ) -> Result<Resolved, Error> {
             let references: Vec<Reference> = texts
                 .iter()
                 .map(|text| Reference::parse(text).unwrap())
                 .collect();
-            let missing = self.temp.path().join("missing");
-            resolve(&missing, &self.config, &references, None, Cache::Use).await
+            resolve(exe, &self.config, &references, None, cache).await
         }
 
         /// How many times `op` has run.
@@ -504,10 +521,15 @@ mod tests {
                 let references = [Reference::parse(FIRST).unwrap()];
                 let missing = test.temp.path().join("missing");
                 for _ in 0..2 {
-                    let resolved =
-                        resolve(&missing, &test.config, &references, None, Cache::Bypass)
-                            .await
-                            .unwrap();
+                    let resolved = resolve(
+                        Ok(missing.clone()),
+                        &test.config,
+                        &references,
+                        None,
+                        Cache::Bypass,
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(values(&resolved), [echoed(FIRST)]);
                     assert!(resolved.warning.is_none(), "{:?}", resolved.warning);
                 }
@@ -517,6 +539,55 @@ mod tests {
 
         assert_eq!(test.calls(), 3);
         assert_eq!((stats.entries, stats.hits, stats.misses), (1, 0, 1));
+    }
+
+    /// A lookup of the op-cache program that failed.
+    fn no_exe() -> io::Result<PathBuf> {
+        Err(io::Error::other("no such program"))
+    }
+
+    #[tokio::test]
+    async fn a_running_daemon_is_used_when_the_program_cant_be_found() {
+        let test = Test::new(COUNT_AND_ECHO);
+
+        let stats = test
+            .serve(async {
+                for _ in 0..2 {
+                    let resolved = test
+                        .read_with(no_exe(), &[FIRST], Cache::Use)
+                        .await
+                        .unwrap();
+                    assert_eq!(values(&resolved), [echoed(FIRST)]);
+                    assert!(resolved.warning.is_none(), "{:?}", resolved.warning);
+                }
+                test.stats_and_stop().await
+            })
+            .await;
+
+        assert_eq!(test.calls(), 1);
+        assert_eq!((stats.entries, stats.hits, stats.misses), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn op_reads_every_value_when_the_program_cant_be_found() {
+        let test = Test::new(COUNT_AND_ECHO);
+
+        let resolved = within(test.read_with(no_exe(), &[FIRST], Cache::Use))
+            .await
+            .unwrap();
+        assert_eq!(values(&resolved), [echoed(FIRST)]);
+        assert_eq!(
+            resolved.warning.unwrap().to_string(),
+            "couldn't use the cache, so op read the secrets directly: \
+             can't find the op-cache program to start the daemon from: no such program"
+        );
+
+        let resolved = within(test.read_with(no_exe(), &[FIRST], Cache::Bypass))
+            .await
+            .unwrap();
+        assert_eq!(values(&resolved), [echoed(FIRST)]);
+        assert!(resolved.warning.is_none(), "{:?}", resolved.warning);
+        assert_eq!(test.calls(), 2);
     }
 
     /// The daemon closes the connection on the handshake in the first case,

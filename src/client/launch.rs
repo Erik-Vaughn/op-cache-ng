@@ -34,13 +34,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// started at the same moment may win the race, and it's used whatever its
 /// version and settings.
 ///
+/// `exe` is the result of looking the program up. It's needed only to start a
+/// daemon, so a failed lookup is returned only then.
+///
 /// Any other error, such as a daemon that isn't trusted, is returned as it
 /// is, and no daemon is started.
 ///
 /// Call this before starting any other process. On Windows, the daemon's log
 /// is inheritable while the daemon starts, so a process started at the same
 /// moment could get it too.
-pub async fn open(exe: &Path, config: &Config) -> Result<Session, Error> {
+pub async fn open(exe: io::Result<PathBuf>, config: &Config) -> Result<Session, Error> {
     let endpoint = &config.daemon.endpoint;
     if let Some(mut session) = Session::try_open(endpoint).await.map_err(Error::Session)? {
         // Only a daemon of this version is sure to answer `Settings`.
@@ -76,7 +79,8 @@ pub async fn stop(session: Session, endpoint: &Endpoint, timeout: Duration) -> R
 /// once it's listening. The log is opened for appending, so what a daemon
 /// that finds another running writes is added to that one's log instead of
 /// replacing it.
-async fn start(exe: &Path, config: &Config) -> Result<Session, Error> {
+async fn start(exe: io::Result<PathBuf>, config: &Config) -> Result<Session, Error> {
+    let exe = exe.map_err(Error::Exe)?;
     let endpoint = &config.daemon.endpoint;
     ensure_private_dir(endpoint.dir()).map_err(Error::Dir)?;
     let log = endpoint.log_path();
@@ -87,7 +91,7 @@ async fn start(exe: &Path, config: &Config) -> Result<Session, Error> {
     let args = DaemonArgs::to_args(&config.daemon);
     let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let mut launched =
-        process::launch(exe, &args, &daemon_env(), endpoint.dir(), &file).map_err(|error| {
+        process::launch(&exe, &args, &daemon_env(), endpoint.dir(), &file).map_err(|error| {
             Error::Launch {
                 log: log.clone(),
                 error,
@@ -173,6 +177,8 @@ fn exited_with(status: ExitStatus, code: u8) -> bool {
 pub enum Error {
     /// Talking to a daemon failed, or it isn't trusted.
     Session(session::Error),
+    /// The op-cache program, which starts the daemon, couldn't be found.
+    Exe(io::Error),
     /// The folder for the daemon's files can't be used.
     Dir(DirError),
     /// The daemon's log couldn't be opened, so no daemon was started.
@@ -194,6 +200,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Session(error) => write!(f, "{error}"),
+            Self::Exe(error) => write!(
+                f,
+                "can't find the op-cache program to start the daemon from: {error}"
+            ),
             Self::Dir(error) => write!(f, "{error}"),
             Self::Log { log, error } => write!(
                 f,
@@ -340,7 +350,7 @@ mod tests {
 
             fs::set_permissions(self.temp.path(), Permissions::from_mode(0o700)).unwrap();
             fs::write(self.temp.path().join("daemon"), "echo \"$@\" >&2\nexit 1\n").unwrap();
-            open(std::path::Path::new("/bin/sh"), &self.config).await
+            open(Ok("/bin/sh".into()), &self.config).await
         }
 
         /// Assert that `error` is the stand-in's failure, and that it got
@@ -406,7 +416,7 @@ mod tests {
         let listener = Listener::bind(test.endpoint()).unwrap();
 
         run_daemon(future::ready(listener), async {
-            let session = open(&test.missing_exe(), &test.config).await.unwrap();
+            let session = open(Ok(test.missing_exe()), &test.config).await.unwrap();
             assert_eq!(session.daemon().pid, std::process::id());
             session.shutdown().await.unwrap();
         })
@@ -421,7 +431,7 @@ mod tests {
             test.endpoint(),
             vec![None],
             false,
-            open(&test.missing_exe(), &test.config),
+            open(Ok(test.missing_exe()), &test.config),
         )
         .await;
 

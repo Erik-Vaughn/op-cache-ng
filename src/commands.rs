@@ -118,8 +118,9 @@ async fn resolve_references(
     account: Option<&OsStr>,
     cache: Cache,
 ) -> Result<Vec<Secret>, Error> {
-    let exe = env::current_exe().map_err(Error::Exe)?;
-    let resolved = resolve::resolve(&exe, config, references, account, cache)
+    // Not `?`: the path is needed only to start a daemon.
+    let exe = env::current_exe();
+    let resolved = resolve::resolve(exe, config, references, account, cache)
         .await
         .map_err(Error::Resolve)?;
     if let Some(warning) = &resolved.warning {
@@ -156,9 +157,6 @@ pub enum Error {
     Config(config::Error),
     /// The runtime the command runs on couldn't be built.
     Runtime(io::Error),
-    /// The path of the op-cache program, which the daemon is started from,
-    /// couldn't be found.
-    Exe(io::Error),
     /// The secrets couldn't be read.
     Resolve(resolve::Error),
     /// The daemon couldn't be reached, or didn't answer as it should.
@@ -202,12 +200,6 @@ impl fmt::Display for Error {
         match self {
             Self::Config(error) => write!(f, "{error}"),
             Self::Runtime(error) => write!(f, "couldn't start the runtime: {error}"),
-            Self::Exe(error) => {
-                write!(
-                    f,
-                    "can't find the op-cache program to start the daemon from: {error}"
-                )
-            }
             Self::Resolve(error) => write!(f, "{error}"),
             Self::Session(error) => write!(f, "{error}"),
             Self::NotRunning => write!(f, "{NOT_RUNNING}"),
