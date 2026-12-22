@@ -593,19 +593,29 @@ mod tests {
         assert_eq!(test.calls(), 2);
     }
 
-    /// The daemon closes the connection on the handshake in the first case,
-    /// and on the lookup in the second.
+    /// The daemon gives a wrong answer to the handshake in the first case and
+    /// to the settings request in the second, and closes the connection on the
+    /// lookup in the third.
     #[tokio::test]
     async fn op_reads_every_value_when_the_cache_cant_be_used() {
-        let cases: [(_, &[&str]); 3] = [
-            (vec![None], &["Hello"]),
-            (vec![welcome(), None], &["Hello", "Settings"]),
+        let cases: [(_, &[&str], &str); 3] = [
+            (
+                vec![answer(Response::Stored)],
+                &["Hello"],
+                "the daemon answered Hello with Stored",
+            ),
+            (
+                vec![welcome(), answer(Response::Stored)],
+                &["Hello", "Settings"],
+                "the daemon answered Settings with Stored",
+            ),
             (
                 vec![welcome(), same_settings(), None],
                 &["Hello", "Settings", "Lookup"],
+                "the daemon closed the connection without answering",
             ),
         ];
-        for (answers, requests) in cases {
+        for (answers, requests, reason) in cases {
             let test = Test::new(COUNT_AND_ECHO);
 
             let (result, received) = fake_daemon(
@@ -621,15 +631,14 @@ mod tests {
             assert_eq!(test.calls(), 2);
             let warning = resolved.warning.unwrap();
             assert!(
-                matches!(
-                    warning,
-                    Warning::Unavailable(launch::Error::Session(session::Error::Closed))
-                ),
+                matches!(warning, Warning::Unavailable(launch::Error::Session(_))),
                 "{warning:?}"
             );
             assert_eq!(
                 warning.to_string(),
-                "couldn't use the cache, so op was asked for the secrets directly: the daemon closed the connection without answering"
+                format!(
+                    "couldn't use the cache, so op was asked for the secrets directly: {reason}"
+                )
             );
             assert_eq!(received, requests);
         }

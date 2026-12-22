@@ -26,6 +26,9 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long to wait between checks on a daemon that's starting or stopping.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How long to wait before trying again when the daemon closes the connection.
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+
 /// Open a session with the daemon at the config's endpoint. When none is
 /// listening, this starts one by running `exe`, the op-cache program, with
 /// the config's settings, and waits for it to listen. A daemon of another
@@ -37,33 +40,60 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// `exe` is the result of looking the program up. It's needed only to start a
 /// daemon, so a failed lookup is returned only then.
 ///
-/// Any other error, such as a daemon that isn't trusted, is returned as it
-/// is, and no daemon is started.
+/// A connection that closes or breaks is tried once more, since another
+/// client may have stopped that daemon to replace it. Any other error, such
+/// as a daemon that isn't trusted, is returned as it is, and no daemon is
+/// started.
 ///
 /// Call this before starting any other process. On Windows, the daemon's log
 /// is inheritable while the daemon starts, so a process started at the same
 /// moment could get it too.
 pub async fn open(exe: io::Result<PathBuf>, config: &Config) -> Result<Session, Error> {
-    let endpoint = &config.daemon.endpoint;
-    if let Some(mut session) = Session::try_open(endpoint).await.map_err(Error::Session)? {
-        // Only a daemon of this version is sure to answer `Settings`.
-        if session.daemon().is_this_version()
-            && session.settings().await.map_err(Error::Session)? == config.daemon.reported()
-        {
-            return Ok(session);
+    let found = match running(config).await {
+        Err(Error::Session(session::Error::Closed | session::Error::Io(_))) => {
+            tokio::time::sleep(RETRY_PAUSE).await;
+            running(config).await?
         }
-        stop(session, endpoint, STOP_TIMEOUT).await?;
+        result => result?,
+    };
+    match found {
+        Some(session) => Ok(session),
+        None => start(exe, config).await,
     }
-    start(exe, config).await
+}
+
+/// A session with the daemon that's listening, if it can be used. One that
+/// can't is stopped, and then, as when none is listening, this gives `None`.
+async fn running(config: &Config) -> Result<Option<Session>, Error> {
+    let endpoint = &config.daemon.endpoint;
+    let Some(mut session) = Session::try_open(endpoint).await.map_err(Error::Session)? else {
+        return Ok(None);
+    };
+    // Only a daemon of this version is sure to answer `Settings`.
+    if session.daemon().is_this_version()
+        && session.settings().await.map_err(Error::Session)? == config.daemon.reported()
+    {
+        return Ok(Some(session));
+    }
+    stop(session, endpoint, STOP_TIMEOUT).await?;
+    Ok(None)
 }
 
 /// Ask the daemon at the other end of `session`, at `endpoint`, to stop,
-/// and wait up to `timeout` for it to stop listening.
+/// and wait up to `timeout` for it to stop listening, or for a daemon with
+/// another process ID to be listening in its place.
 pub async fn stop(session: Session, endpoint: &Endpoint, timeout: Duration) -> Result<(), Error> {
     let pid = session.daemon().pid;
     session.shutdown().await.map_err(Error::Session)?;
     let deadline = Instant::now() + timeout;
     while ipc::is_listening(endpoint) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(Ok(Some(next))) =
+            tokio::time::timeout(remaining, Session::try_open(endpoint)).await
+            && next.daemon().pid != pid
+        {
+            break;
+        }
         if Instant::now() >= deadline {
             return Err(Error::NotStopped {
                 pid,
@@ -257,10 +287,11 @@ mod tests {
     use crate::platform::tests::{shell, test_endpoint, wait_for_exit};
     #[cfg(unix)]
     use crate::protocol::DaemonSettings;
-    use crate::protocol::Response;
-    #[cfg(unix)]
-    use crate::testing::welcome;
-    use crate::testing::{answer, fake_daemon, other_version, real_daemon, test_config, within};
+    use crate::protocol::{BUILD, PROTOCOL, Response, read_frame, write_frame};
+    use crate::testing::{
+        answer, fake_daemon, other_version, real_daemon, same_settings, test_config, welcome,
+        within,
+    };
 
     /// A wait short enough to run out within a test.
     const SHORT: Duration = Duration::from_millis(100);
@@ -431,7 +462,7 @@ mod tests {
 
         let (result, received) = fake_daemon(
             test.endpoint(),
-            vec![None],
+            vec![answer(Response::Stored)],
             false,
             open(Ok(test.missing_exe()), &test.config),
         )
@@ -439,14 +470,70 @@ mod tests {
 
         let error = result.unwrap_err();
         assert!(
-            matches!(error, Error::Session(session::Error::Closed)),
+            matches!(error, Error::Session(session::Error::Unexpected { .. })),
             "{error:?}"
         );
-        assert_eq!(
-            error.to_string(),
-            "the daemon closed the connection without answering"
-        );
+        assert_eq!(error.to_string(), "the daemon answered Hello with Stored");
         assert_eq!(received, ["Hello"]);
+    }
+
+    #[tokio::test]
+    async fn open_tries_again_when_the_daemon_closes_the_connection() {
+        let test = Test::new();
+        let mut listener = Listener::bind(test.endpoint()).unwrap();
+        let daemon = async {
+            let mut first = listener.accept().await.unwrap();
+            read_frame(&mut first).await.unwrap();
+            drop(first);
+            let mut second = listener.accept().await.unwrap();
+            for frame in [welcome(), same_settings()] {
+                read_frame(&mut second).await.unwrap();
+                write_frame(&mut second, &frame.unwrap()).await.unwrap();
+            }
+            second
+        };
+
+        let (session, _second) =
+            within(async { tokio::join!(open(Ok(test.missing_exe()), &test.config), daemon) })
+                .await;
+
+        assert_eq!(session.unwrap().daemon().pid, 1);
+    }
+
+    #[tokio::test]
+    async fn stop_is_done_once_another_daemon_listens() {
+        let test = Test::new();
+        let mut listener = Listener::bind(test.endpoint()).unwrap();
+        let daemon = async {
+            let mut old = listener.accept().await.unwrap();
+            for frame in [other_version(), answer(Response::ShuttingDown)] {
+                read_frame(&mut old).await.unwrap();
+                write_frame(&mut old, &frame.unwrap()).await.unwrap();
+            }
+            drop(old);
+            let welcome = answer(Response::Welcome {
+                protocol: PROTOCOL,
+                build: BUILD,
+                pid: 2,
+            });
+            // A connection that closes without a handshake only checks that
+            // something is listening.
+            loop {
+                let mut new = listener.accept().await.unwrap();
+                if let Ok(Some(_)) = read_frame(&mut new).await {
+                    write_frame(&mut new, &welcome.unwrap()).await.unwrap();
+                    break new;
+                }
+            }
+        };
+        let client = async {
+            let session = Session::open(test.endpoint()).await.unwrap();
+            stop(session, test.endpoint(), STOP_TIMEOUT).await
+        };
+
+        let (result, _new) = within(async { tokio::join!(client, daemon) }).await;
+
+        result.unwrap();
     }
 
     #[tokio::test]

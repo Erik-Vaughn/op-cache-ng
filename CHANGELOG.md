@@ -7,6 +7,9 @@
 - On Windows, a failed `inject --force` says where the old file's contents are when it can't move them back, and a successful one warns when it can't remove its `.op-cache-*.old` copy.
 - On Windows, `inject --force` gives the temporary file the old file's access list before writing secrets to it, not only when it moves it into place.
 - On Linux, `inject --force` keeps the old file's ACL, so the new file no longer gives the group more access than the old one did.
+- On Windows, `run` finds a `.com`, `.bat` or `.cmd` program named without its extension. A match in `PATH` is used ahead of an `.exe` of the same name in `op-cache`'s own folder or the Windows system folders.
+- A client whose daemon is being replaced by another client tries again, instead of falling back to `op`.
+- `run --env-file` reports a variable that a file expands and that isn't valid Unicode, instead of expanding it to nothing.
 
 ## 0.3.0
 

@@ -91,7 +91,19 @@ enum LoadErrorKind {
     Read(io::Error),
     TooLarge,
     NotUtf8,
+    VariableNotUnicode(String),
     Parse(ParseError),
+}
+
+impl LoadError {
+    /// The file at `path` expands the environment variable `name`, whose value
+    /// isn't valid Unicode.
+    pub fn variable_not_unicode(path: &Path, name: String) -> Self {
+        Self {
+            path: path.to_owned(),
+            error: LoadErrorKind::VariableNotUnicode(name),
+        }
+    }
 }
 
 impl fmt::Display for LoadError {
@@ -101,6 +113,12 @@ impl fmt::Display for LoadError {
             LoadErrorKind::Read(error) => write!(f, "can't read {path}: {error}"),
             LoadErrorKind::TooLarge => write!(f, "{path} is larger than {MAX_LEN} bytes"),
             LoadErrorKind::NotUtf8 => write!(f, "{path} isn't valid UTF-8"),
+            LoadErrorKind::VariableNotUnicode(name) => {
+                write!(
+                    f,
+                    "{path}: the environment variable {name} isn't valid Unicode"
+                )
+            }
             LoadErrorKind::Parse(error) => write!(f, "{path}: {error}"),
         }
     }

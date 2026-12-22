@@ -92,11 +92,11 @@ Errors and warnings each go to stderr as one line that starts with `op-cache:`. 
 - `$NAME`, `${NAME}` and `${NAME:-default}` are replaced outside single quotes, with a variable set above in the same file, else one in op-cache's environment, else nothing. The default is used only when the variable isn't set, and has no spaces. So `op://$APP_ENV/db/password` picks its vault from `APP_ENV`.
 - Nothing after a quoted value but a comment is allowed.
 
-A file that can't be read, isn't UTF-8, is over 1 MiB or has a mistake stops the command before anything is read. The error names the file, line and column, and never shows any of its text.
+A file that can't be read, isn't UTF-8, is over 1 MiB or has a mistake stops the command before anything is read. The error names the file, line and column, and never shows any of its text. A file that expands a variable whose value in `op-cache`'s environment isn't valid Unicode stops the command too, and the error names the variable.
 
 The command isn't run if `op` can't read a secret, an `op://` value isn't valid UTF-8, or a secret contains a NUL byte, which no environment variable can hold. On Windows, a secret must also be valid UTF-8, since a variable's value there is text. The error names the variable, or is what `op` reported.
 
-On Linux, the command replaces the `op-cache` process. Windows can't replace a process, so there `op-cache` waits for the command, leaves Ctrl+C and Ctrl+Break to it, and exits with its exit code. A command that can't be started is reported as an error.
+On Linux, the command replaces the `op-cache` process. Windows can't replace a process, so there `op-cache` waits for the command, leaves Ctrl+C and Ctrl+Break to it, and exits with its exit code. A command that can't be started is reported as an error. On Windows, a program named without an extension is looked for in each folder of `PATH` as a `.com`, `.exe`, `.bat` or `.cmd` file, in the order `PATHEXT` lists them, as `cmd` does.
 
 Unlike `op run`, `op-cache run` doesn't mask secrets in the command's output.
 

@@ -1,7 +1,8 @@
 //! `op-cache run`, which runs a command with each secret reference in its
 //! environment replaced by the secret.
 
-use std::env;
+use std::cell::RefCell;
+use std::env::{self, VarError};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 #[cfg(unix)]
@@ -14,6 +15,8 @@ use crate::cli::RunArgs;
 use crate::client::resolve::Cache;
 use crate::config::Config;
 use crate::dotenv;
+#[cfg(windows)]
+use crate::platform::process;
 use crate::reference::{Reference, SCHEME};
 use crate::secret::Secret;
 
@@ -25,7 +28,8 @@ use crate::secret::Secret;
 /// and the reason is reported as a warning. With no references, nothing is
 /// read and no daemon is started.
 pub async fn run(config: Config, args: RunArgs) -> Result<Command, Error> {
-    let file_vars = load_env_files(&args.env_file).map_err(Error::EnvFile)?;
+    let file_vars =
+        load_env_files(&args.env_file, |name| env::var(name)).map_err(Error::EnvFile)?;
     // A variable a file sets hides the environment's, and isn't looked at for
     // a reference.
     let environment =
@@ -33,6 +37,8 @@ pub async fn run(config: Config, args: RunArgs) -> Result<Command, Error> {
     let variables =
         Variables::find(environment.chain(file_vars.iter().cloned())).map_err(Error::Variable)?;
     let (program, program_args) = args.command.split_first().expect("clap requires a command");
+    #[cfg(windows)]
+    let program = &find_program(program, &file_vars);
     let mut command = Command::new(program);
     command.args(program_args);
     command.envs(file_vars.iter().map(|(name, value)| (name, value)));
@@ -51,13 +57,46 @@ pub async fn run(config: Config, args: RunArgs) -> Result<Command, Error> {
     Ok(command)
 }
 
+/// The program `name` names, looked for in the `PATH` the command gets, or
+/// `name` as it is when it isn't found there.
+#[cfg(windows)]
+fn find_program(name: &OsStr, file_vars: &[(OsString, OsString)]) -> OsString {
+    let path = file_vars
+        .iter()
+        .find(|(set, _)| same_name(set, OsStr::new("PATH")))
+        .map(|(_, value)| value.clone())
+        .or_else(|| env::var_os("PATH"))
+        .unwrap_or_default();
+    let pathext = env::var_os("PATHEXT").unwrap_or_default();
+    process::find_program(name, &path, &pathext)
+        .map_or_else(|| name.to_owned(), PathBuf::into_os_string)
+}
+
 /// The variables the `--env-file`s at `paths` set. A name set by more than one
 /// file has the value from the last, as with `op run`. A file's `$NAME`s are
-/// expanded from op-cache's environment, not from the files before it.
-fn load_env_files(paths: &[PathBuf]) -> Result<Vec<(OsString, OsString)>, dotenv::LoadError> {
+/// expanded from `environment`, not from the files before it, and one whose
+/// value there isn't valid Unicode is an error.
+fn load_env_files(
+    paths: &[PathBuf],
+    environment: impl Fn(&str) -> Result<String, VarError>,
+) -> Result<Vec<(OsString, OsString)>, dotenv::LoadError> {
     let mut vars: Vec<(OsString, OsString)> = Vec::new();
     for path in paths {
-        let file = dotenv::load(path, |name| env::var(name).ok())?;
+        let not_unicode = RefCell::new(None);
+        let file = dotenv::load(path, |name| match environment(name) {
+            Ok(value) => Some(value),
+            Err(VarError::NotPresent) => None,
+            Err(VarError::NotUnicode(_)) => {
+                not_unicode
+                    .borrow_mut()
+                    .get_or_insert_with(|| name.to_owned());
+                None
+            }
+        });
+        if let Some(name) = not_unicode.into_inner() {
+            return Err(dotenv::LoadError::variable_not_unicode(path, name));
+        }
+        let file = file?;
         for (name, value) in file {
             let (name, value) = (OsString::from(name), OsString::from(value));
             match vars.iter_mut().find(|(set, _)| same_name(set, &name)) {
@@ -213,9 +252,10 @@ impl std::error::Error for VariableError {}
 
 #[cfg(test)]
 mod tests {
+    use std::env::VarError;
     use std::ffi::OsStr;
 
-    use super::{VariableError, Variables};
+    use super::{VariableError, Variables, load_env_files};
     use crate::reference::Reference;
     use crate::secret::Secret;
     use crate::testing::{FIRST, SECOND, not_utf8, vars};
@@ -383,6 +423,26 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "the secret for SECRET contains a NUL byte, which an environment variable can't hold"
+        );
+    }
+
+    #[test]
+    fn a_file_that_expands_a_variable_that_isnt_unicode_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".env");
+        std::fs::write(&path, "A=${BAD:-default}\n").unwrap();
+
+        let error = load_env_files(std::slice::from_ref(&path), |_| {
+            Err(VarError::NotUnicode(not_utf8("value")))
+        })
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{}: the environment variable BAD isn't valid Unicode",
+                path.display()
+            )
         );
     }
 }

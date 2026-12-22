@@ -1,6 +1,7 @@
 //! Starting and hardening the daemon on Windows, waiting for the request to
 //! stop it, and running commands.
 
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -8,7 +9,7 @@ use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitStatus};
 use std::ptr;
 
@@ -457,6 +458,43 @@ impl StopSignal {
     }
 }
 
+/// Where the program `name` is, found as `cmd` finds it, so a batch file can
+/// be run by its name: `name` with `.com`, `.exe`, `.bat` or `.cmd` added, in
+/// the order `pathext` lists them. A name without a folder is looked for in
+/// each folder of `path` in turn, and one with a folder only there. `None`
+/// when `name` has an extension already or no such file is found, which leaves
+/// the lookup to `Command`.
+pub fn find_program(name: &OsStr, path: &OsStr, pathext: &OsStr) -> Option<PathBuf> {
+    const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    let name = Path::new(name);
+    if name.file_name().is_none() || name.extension().is_some() {
+        return None;
+    }
+    let listed = pathext.to_string_lossy().to_ascii_lowercase();
+    let mut extensions: Vec<&str> = listed
+        .split(';')
+        .filter(|extension| RUNNABLE.contains(extension))
+        .collect();
+    if extensions.is_empty() {
+        extensions = RUNNABLE.to_vec();
+    }
+    let find = |base: PathBuf| {
+        extensions.iter().find_map(|extension| {
+            let mut file = base.clone().into_os_string();
+            file.push(extension);
+            let file = PathBuf::from(file);
+            file.is_file().then_some(file)
+        })
+    };
+    if name.file_name() == Some(name.as_os_str()) {
+        env::split_paths(path)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .find_map(|folder| find(folder.join(name)))
+    } else {
+        find(name.to_owned())
+    }
+}
+
 /// Run `command` and exit with its exit code. Returns only if it couldn't
 /// start.
 ///
@@ -512,8 +550,8 @@ mod tests {
 
     use super::super::open_process;
     use super::{
-        Launched, StopSignal, command_line, detach, environment_block, harden, harden_thread,
-        launch, lock_memory,
+        Launched, StopSignal, command_line, detach, environment_block, find_program, harden,
+        harden_thread, launch, lock_memory,
     };
     use crate::platform::Detached;
     use crate::platform::fs::PrivateFile;
@@ -745,5 +783,33 @@ mod tests {
     fn detaching_returns_the_daemon() {
         // SAFETY: nothing on Windows.
         assert_eq!(unsafe { detach() }.unwrap(), Detached::Daemon);
+    }
+
+    #[test]
+    fn a_program_is_found_by_its_name_as_cmd_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let (first, second) = (temp.path().join("first"), temp.path().join("second"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        for file in [
+            first.join("tool.cmd"),
+            second.join("tool.exe"),
+            second.join("other.bat"),
+            second.join("other.exe"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let find = |name: &str| find_program(OsStr::new(name), &path, OsStr::new(".EXE;.BAT;.CMD"));
+
+        assert_eq!(find("tool"), Some(first.join("tool.cmd")));
+        assert_eq!(find("other"), Some(second.join("other.exe")));
+        assert_eq!(find("tool.cmd"), None);
+        assert_eq!(find("missing"), None);
+        let with_folder = second.join("other");
+        assert_eq!(
+            find_program(with_folder.as_os_str(), OsStr::new(""), OsStr::new(".BAT")),
+            Some(second.join("other.bat"))
+        );
     }
 }
