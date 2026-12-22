@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The protocol between the client and daemon is now version 3, so the first `read`, `run` or `inject` that uses the cache after upgrading replaces a running daemon, which empties the cache.
+
+### Fixed
+
+- A change to `ttl_seconds`, `max_entries` or `lock_memory` now reaches a running daemon: `read`, `run` and `inject` replace a daemon that was started with other settings.
+- A `--refresh` that fails no longer leaves the old value cached.
+- A failed `inject --force` no longer destroys the output file. The new file is written next to it and moved into place, so the folder has to be writable.
+- The umask no longer reduces the permissions `--file-mode` gives a new file.
+- `read`, `run` and `inject` no longer fail when the path of the `op-cache` program can't be found and no daemon has to be started.
+- `inject` finds a missing output folder, or an output that's a symlink leading nowhere without `--force`, before `op` reads any secret.
+- An error or warning of several lines, such as one from `op`, is printed as one line.
+- When `op` fails, the warning that the cache couldn't be used is still printed.
+- `--separator` takes a value that starts with `-`, such as `---`.
+- `read` has `op` read a reference once, however often it's given.
+
 ## 0.2.0
 
 ### Added

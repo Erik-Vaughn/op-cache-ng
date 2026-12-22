@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(value(r"a\$HOME"), "a$HOME");
         assert_eq!(value(r"a\#b"), "a#b");
         assert_eq!(value(r"a\nb"), r"a\nb");
-        assert_eq!(value(r"aA"), r"aA");
+        assert_eq!(value(r"a\u0041"), r"a\u0041");
         assert_eq!(value(r"end\"), r"end\");
     }
 
@@ -511,7 +511,7 @@ mod tests {
             "double /home/me \n \"q\" \\ #x"
         );
         assert_eq!(value(r#""a\$HOME""#), "a$HOME");
-        assert_eq!(value(r#""Aé""#), "A\u{e9}");
+        assert_eq!(value(r#""\u0041\u00e9""#), "A\u{e9}");
         assert_eq!(value("\"  kept  \""), "  kept  ");
         assert_eq!(value("\"two\nlines\""), "two\nlines");
         assert_eq!(value("\"a\" # comment"), "a");

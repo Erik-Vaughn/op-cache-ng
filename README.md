@@ -18,7 +18,7 @@ From a checkout of this repository:
 cargo install --path .
 ```
 
-On Windows, run `op-cache stop` before you reinstall. Windows can't replace a running program, so `cargo install` fails while the daemon is running. A `read` or `run` that uses the cache starts the daemon again, so don't run either until the install finishes. On Linux there's no need to stop it: the next `read` or `run` that uses the cache replaces a daemon left running by another version.
+On Windows, run `op-cache stop` before you reinstall. Windows can't replace a running program, so `cargo install` fails while the daemon is running. A `read`, `run` or `inject` that uses the cache starts the daemon again, so don't run either until the install finishes. On Linux there's no need to stop it: the next `read`, `run` or `inject` that uses the cache replaces a daemon left running by another version.
 
 ### Upgrading from op-cache 0.x
 
@@ -69,9 +69,9 @@ op-cache clear
 op-cache stop
 ```
 
-`read` and `run` start the daemon when they need it. `status`, `stats`, `clear` and `stop` never do: when no daemon is running, they print `daemon not running`.
+`read`, `run` and `inject` start the daemon when they need it. `status`, `stats`, `clear` and `stop` never do: when no daemon is running, they print `daemon not running`.
 
-`--no-cache`, for `read` and `run`, has `op` read every secret and neither looks in the cache nor stores what `op` read: no daemon is contacted or started. A secret already cached stays there until it expires or `op-cache clear` drops it, so after changing a secret, `op-cache clear` makes the next read without `--no-cache` read it again.
+`--no-cache`, for `read`, `run` and `inject`, has `op` read every secret and neither looks in the cache nor stores what `op` read: no daemon is contacted or started. A secret already cached stays there until it expires or `op-cache clear` drops it, so after changing a secret, `op-cache clear` makes the next read without `--no-cache` read it again.
 
 `--refresh`, for `read`, `run` and `inject`, drops the cached values of the secrets you name, has `op` read them and caches what it read. When `op` or caching then fails, the old value is still gone, so the next read runs `op` again. Use it after changing a secret to update just the secrets you name, where `op-cache clear` drops all of them. It uses the daemon, so it can't be combined with `--no-cache`.
 
@@ -150,7 +150,7 @@ Cache Statistics:
   Hit Rate: 50.0%
 
 $ op-cache status
-daemon running (pid 4242, version 0.1.0)
+daemon running (pid 4242, version 0.2.0)
 ```
 
 Before the first lookup, `stats` shows `Hit Rate: n/a`, since `0.0%` would suggest every lookup missed.
@@ -173,7 +173,7 @@ Before the first lookup, `stats` shows `Hit Rate: n/a`, since `0.0%` would sugge
 1. The client works out a cache key for each reference, a hash of the reference and of the settings that pick the 1Password identity (see [Security](#security)). The daemon only ever sees these keys, never a reference or a token
 2. The client opens one connection to the daemon and looks up every key in one request
 3. For each secret the cache doesn't have, the client runs `op read --no-newline`, up to four at a time, then stores what `op` read in one request
-4. The first `read` or `run` that needs the daemon starts it in the background, with an empty environment (on Windows, only `SystemRoot`). A daemon left running by another version, or started with other settings, is stopped and replaced, which empties the cache
+4. The first `read`, `run` or `inject` that needs the daemon starts it in the background, with an empty environment (on Windows, only `SystemRoot`). A daemon left running by another version, or started with other settings, is stopped and replaced, which empties the cache
 5. If the daemon can't be started or doesn't answer in time, the client prints a warning and `op` reads every secret, so a broken cache never breaks a read. A daemon that fails the check on who is serving it (see [Security](#security)) is an error instead, and no secret is read at all
 
 The client, not the daemon, runs `op`. So `op` runs in your terminal session with your environment, and 1Password app integration works as it does when you run `op` yourself.
@@ -245,7 +245,7 @@ On Windows, memory can't be kept out of the page file, so `lock_memory = true` o
 - The log holds only a few fixed events, such as the daemon starting and stopping and the connections it refused. Nothing a client sends is logged except the protocol and build of a client that speaks another protocol, with the build cut to 64 characters, so no secret or reference reaches the log
 - The daemon stops cleanly on `op-cache stop`, and on Linux also on SIGTERM or SIGINT, as at system shutdown: it closes every connection, wipes the cache, removes its socket if the socket is still its own, and empties its pid file. On Linux it also stops this way when its socket is deleted or replaced, which it checks every 30 seconds, as when logout removes the runtime directory. On Windows the background daemon has no console to notify it, so sign-out or shutdown simply ends the process
 
-What this does not protect against: any process running as you can still ask the daemon for a secret it can name, without a 1Password prompt, until the TTL expires or you run `op-cache clear`. Such a process can also store a value of its own under a reference, and `read` and `run` then use it in place of the real secret until it expires or you run `op-cache clear`. This reaches further than `op` alone. 1Password authorizes `op` for one terminal session at a time (on Windows, for one calling process), and that authorization ends after 10 minutes unused, after 12 hours, or when 1Password locks ([1Password CLI app integration security](https://developer.1password.com/docs/cli/app-integration-security)). The cache outlives all three, and serves every process of yours, not just the terminal that read the secret.
+What this does not protect against: any process running as you can still ask the daemon for a secret it can name, without a 1Password prompt, until the TTL expires or you run `op-cache clear`. Such a process can also store a value of its own under a reference, and `read`, `run` and `inject` then use it in place of the real secret until it expires or you run `op-cache clear`. This reaches further than `op` alone. 1Password authorizes `op` for one terminal session at a time (on Windows, for one calling process), and that authorization ends after 10 minutes unused, after 12 hours, or when 1Password locks ([1Password CLI app integration security](https://developer.1password.com/docs/cli/app-integration-security)). The cache outlives all three, and serves every process of yours, not just the terminal that read the secret.
 
 Plaintext copies also pass through the client process and through kernel socket, pipe and output buffers. The client wipes its own copies once it's done with them, but some are out of its reach, such as the one in the standard output buffer and those the standard library makes to start `run`'s command. On Linux, `run` replaces itself with your command, which hands its memory back to the kernel. On Windows, `run` keeps those copies in memory until your command exits.
 

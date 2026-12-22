@@ -11,7 +11,7 @@ Before either side sends or reads anything, it checks who is at the other end:
 - On Linux, the peer's user ID, as the kernel reports it, must be the same
 - On Windows, the peer must run as the same user at the same elevation level. The client also checks that the pipe belongs to the same user
 
-A daemon that fails the client's check is an error: the client sends it nothing, and `read` and `run` read no secret, not even with `op`. A client that fails the daemon's check is logged and disconnected.
+A daemon that fails the client's check is an error: the client sends it nothing, and `read`, `run` and `inject` read no secret, not even with `op`. A client that fails the daemon's check is logged and disconnected.
 
 A command opens one connection and sends every request over it:
 
@@ -26,11 +26,11 @@ A command opens one connection and sends every request over it:
 
 A command that just started the daemon doesn't send `Settings`, and neither does `status` to a daemon of another version.
 
-`read` and `run` don't connect when none of their references can be cached.
+`read`, `run` and `inject` don't connect when none of their references can be cached.
 
 Requests and responses alternate: the client sends a request and reads its response before sending the next. Each response has the same tag as the request it answers. The client gives opening the connection, which takes connecting, the check and the handshake, 2 seconds, and gives each request after that 2 seconds. The daemon doesn't close idle connections, so a connection stays open while `op` reads the secrets the cache didn't have.
 
-There are no error messages. The daemon closes the connection when a request can't be decoded or comes out of order, and logs why, without anything the client sent. The client drops the connection after any error, such as a response that can't be decoded, answers another request, has the wrong number of values or doesn't arrive in time. `read` and `run` then print a warning and carry on without the cache. The other commands report an error.
+There are no error messages. The daemon closes the connection when a request can't be decoded or comes out of order, and logs why, without anything the client sent. The client drops the connection after any error, such as a response that can't be decoded, answers another request, has the wrong number of values or doesn't arrive in time. `read`, `run` and `inject` then print a warning and carry on without the cache. The other commands report an error.
 
 ## Frames
 
@@ -74,7 +74,7 @@ Every connection starts with `Hello`, and the daemon answers it with `Welcome` w
 | `Hello` field | Type | Holds |
 |---|---|---|
 | protocol | `u32` | the client's protocol version, 3 |
-| build | `string` | the client's op-cache version, such as `0.1.0` |
+| build | `string` | the client's op-cache version, such as `0.2.0` |
 
 | `Welcome` field | Type | Holds |
 |---|---|---|
@@ -216,7 +216,7 @@ The protocol version changes whenever an encoding does. The exceptions are `Hell
 
 When a client speaks another protocol, the daemon logs the client's protocol and build, with the build cut to 64 characters, and answers its `Hello`. After that it takes only `Shutdown`, and any other request closes the connection. A client sends nothing but `Shutdown` to a daemon of another protocol.
 
-`read` and `run` use a daemon only when its protocol and build both match the client's, and its settings match the client's config. Otherwise they stop it and start their own, which empties the cache. Because builds are compared too, a client that finds a daemon already listening uses it only if it runs the same code. When two clients start a daemon at the same moment, each uses whichever daemon starts listening, even one of another build or with other settings, so they don't keep replacing each other's. The next `read` or `run` then replaces such a daemon.
+`read`, `run` and `inject` use a daemon only when its protocol and build both match the client's, and its settings match the client's config. Otherwise they stop it and start their own, which empties the cache. Because builds are compared too, a client that finds a daemon already listening uses it only if it runs the same code. When two clients start a daemon at the same moment, each uses whichever daemon starts listening, even one of another build or with other settings, so they don't keep replacing each other's. The next `read`, `run` or `inject` then replaces such a daemon.
 
 The other commands work like this:
 

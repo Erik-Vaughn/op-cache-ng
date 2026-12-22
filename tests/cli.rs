@@ -406,8 +406,7 @@ fn wait_until_within(timeout: Duration, what: &str, mut done: impl FnMut() -> bo
     }
 }
 
-/// The pid of the daemon in `sandbox`, from its log. Windows doesn't let the
-/// pid file be read while the daemon holds its lock.
+/// The pid of the daemon in `sandbox`, from its log.
 fn daemon_pid(sandbox: &Sandbox) -> u32 {
     let log = fs::read_to_string(&sandbox.log).unwrap();
     log.lines()
@@ -854,8 +853,6 @@ fn secret_is_read_again_for_another_identity() {
 /// its pid file is kept but emptied, its log ends with its stopping, nothing
 /// is listening, and the next read starts a new daemon with an empty cache.
 fn assert_stopped_cleanly(sandbox: &Sandbox, reason: &str) {
-    // Windows doesn't let the pid file be read until the daemon frees its
-    // lock.
     wait_until("the daemon to empty its pid file", || {
         fs::read(&sandbox.pid).is_ok_and(|pid| pid.is_empty())
     });
