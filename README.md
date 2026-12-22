@@ -173,7 +173,7 @@ Before the first lookup, `stats` shows `Hit Rate: n/a`, since `0.0%` would sugge
 1. The client works out a cache key for each reference, a hash of the reference and of the settings that pick the 1Password identity (see [Security](#security)). The daemon only ever sees these keys, never a reference or a token
 2. The client opens one connection to the daemon and looks up every key in one request
 3. For each secret the cache doesn't have, the client runs `op read --no-newline`, up to four at a time, then stores what `op` read in one request
-4. The first `read` or `run` that needs the daemon starts it in the background, with an empty environment (on Windows, only `SystemRoot`). A daemon left running by another version is stopped and replaced, which empties the cache
+4. The first `read` or `run` that needs the daemon starts it in the background, with an empty environment (on Windows, only `SystemRoot`). A daemon left running by another version, or started with other settings, is stopped and replaced, which empties the cache
 5. If the daemon can't be started or doesn't answer in time, the client prints a warning and `op` reads every secret, so a broken cache never breaks a read. A daemon that fails the check on who is serving it (see [Security](#security)) is an error instead, and no secret is read at all
 
 The client, not the daemon, runs `op`. So `op` runs in your terminal session with your environment, and 1Password app integration works as it does when you run `op` yourself.
@@ -209,6 +209,8 @@ lock_memory = false      # Linux only: lock the daemon's memory so secrets never
 ```
 
 Every setting is optional. A key not listed above is an error, and so is a value of 0, so a misspelled or impossible setting isn't silently ignored. When the folder has a `config.yaml` and no `config.toml`, each command warns that `config.yaml` isn't read.
+
+Changes apply from the next command, with no need to run `op-cache stop`. After a change to `ttl_seconds`, `max_entries` or `lock_memory`, the next `read`, `run` or `inject` that uses the cache restarts the daemon, which empties the cache. Until then the old settings stay in effect, and `op-cache status` says so. If you switch between config files that differ in these three settings, give each its own `socket_path`, or every switch empties the cache. A daemon on a `socket_path` you no longer use keeps running, so run `op-cache stop` before you change that one.
 
 ### `socket_path` on Linux
 

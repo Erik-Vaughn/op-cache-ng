@@ -6,10 +6,17 @@ use crate::config::Config;
 use crate::protocol::BUILD;
 
 /// Show whether the daemon is running and, if it is, its process ID and
-/// version. This never starts a daemon.
+/// version, and whether its settings differ from the config's. This never
+/// starts a daemon.
 pub async fn run(config: Config) -> Result<(), Error> {
     match running_daemon(&config).await? {
-        Some(session) => print(describe(session.daemon()).as_bytes()),
+        Some(mut session) => {
+            // A daemon of another version is replaced whatever its settings,
+            // and may not answer `Settings`.
+            let other_settings = session.daemon().is_this_version()
+                && session.settings().await.map_err(Error::Session)? != config.daemon.reported();
+            print(describe(session.daemon(), other_settings).as_bytes())
+        }
         None => print_not_running(),
     }
 }
@@ -18,9 +25,15 @@ pub async fn run(config: Config) -> Result<(), Error> {
 /// its `Welcome`, so they're those of the daemon that answered. A daemon of
 /// another version is replaced the next time a read or run uses the cache,
 /// which the line says, since until then the version shown isn't this one.
-fn describe(daemon: &Daemon) -> String {
+/// So is a daemon with `other_settings` than the config's, which until then
+/// don't apply.
+fn describe(daemon: &Daemon, other_settings: bool) -> String {
     let Daemon { build, pid, .. } = daemon;
-    if daemon.is_this_version() {
+    if other_settings {
+        format!(
+            "daemon running (pid {pid}, version {build}, restarted with the config's settings the next time a read or run uses the cache)\n"
+        )
+    } else if daemon.is_this_version() {
         format!("daemon running (pid {pid}, version {build})\n")
     } else {
         format!(
@@ -44,8 +57,24 @@ mod tests {
         };
 
         assert_eq!(
-            describe(&daemon),
+            describe(&daemon, false),
             format!("daemon running (pid 1234, version {BUILD})\n")
+        );
+    }
+
+    #[test]
+    fn daemon_with_other_settings_is_described_as_one_to_restart() {
+        let daemon = Daemon {
+            protocol: PROTOCOL,
+            build: BUILD.to_owned(),
+            pid: 1234,
+        };
+
+        assert_eq!(
+            describe(&daemon, true),
+            format!(
+                "daemon running (pid 1234, version {BUILD}, restarted with the config's settings the next time a read or run uses the cache)\n"
+            )
         );
     }
 
@@ -66,7 +95,7 @@ mod tests {
 
         for daemon in daemons {
             assert_eq!(
-                describe(&daemon),
+                describe(&daemon, false),
                 format!(
                     "daemon running (pid 1234, version 0.0.9, replaced by {BUILD} the next time a read or run uses the cache)\n"
                 ),

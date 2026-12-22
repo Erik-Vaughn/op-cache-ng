@@ -15,7 +15,9 @@ use crate::daemon::{Cache, Settings, serve};
 use crate::key::Key;
 use crate::platform::ipc::{Endpoint, Listener};
 use crate::platform::tests::test_endpoint;
-use crate::protocol::{BUILD, PROTOCOL, Request, Response, read_frame, write_frame};
+use crate::protocol::{
+    BUILD, DaemonSettings, PROTOCOL, Request, Response, read_frame, write_frame,
+};
 
 /// How long a test waits for what it runs to finish, so a daemon or client
 /// that doesn't fails the test instead of hanging the run.
@@ -136,6 +138,21 @@ pub fn test_cache() -> Cache {
     Cache::new(Duration::from_secs(60), 100)
 }
 
+/// The settings the daemon of a test reports, which are those of
+/// [`test_config`].
+pub fn test_settings() -> DaemonSettings {
+    DaemonSettings {
+        ttl_seconds: 60,
+        max_entries: 100,
+        lock_memory: false,
+    }
+}
+
+/// A `Settings` with those of [`test_config`], as a fake daemon's answer.
+pub fn same_settings() -> Option<Zeroizing<Vec<u8>>> {
+    answer(Response::Settings(test_settings()))
+}
+
 /// Run the real daemon's server on the listener `bind` produces, with an
 /// empty cache, until `stop` is done, while `client` runs, and return what
 /// `client` does.
@@ -145,7 +162,7 @@ pub async fn real_daemon<T>(
     client: impl Future<Output = T>,
 ) -> T {
     let daemon = async {
-        serve(bind.await, test_cache(), stop).await;
+        serve(bind.await, test_cache(), test_settings(), stop).await;
     };
     within(async { tokio::join!(daemon, client).1 }).await
 }

@@ -349,7 +349,8 @@ mod tests {
     use crate::protocol::{PROTOCOL, Response};
     use crate::reference::Reference;
     use crate::testing::{
-        FIRST, SECOND, answer, fake_daemon, serve_endpoint, test_config, welcome, within,
+        FIRST, SECOND, answer, fake_daemon, same_settings, serve_endpoint, test_config, welcome,
+        within,
     };
 
     /// A reference whose value is never cached, since it names a variable.
@@ -522,9 +523,13 @@ mod tests {
     /// and on the lookup in the second.
     #[tokio::test]
     async fn op_reads_every_value_when_the_cache_cant_be_used() {
-        let cases: [(_, &[&str]); 2] = [
+        let cases: [(_, &[&str]); 3] = [
             (vec![None], &["Hello"]),
-            (vec![welcome(), None], &["Hello", "Lookup"]),
+            (vec![welcome(), None], &["Hello", "Settings"]),
+            (
+                vec![welcome(), same_settings(), None],
+                &["Hello", "Settings", "Lookup"],
+            ),
         ];
         for (answers, requests) in cases {
             let test = Test::new(COUNT_AND_ECHO);
@@ -561,6 +566,7 @@ mod tests {
         let test = Test::new(COUNT_AND_ECHO);
         let answers = vec![
             welcome(),
+            same_settings(),
             answer(Response::Values { values: vec![None] }),
             None,
         ];
@@ -584,7 +590,7 @@ mod tests {
             warning.to_string(),
             "couldn't cache what op read: the daemon closed the connection without answering"
         );
-        assert_eq!(received, ["Hello", "Lookup", "Store"]);
+        assert_eq!(received, ["Hello", "Settings", "Lookup", "Store"]);
     }
 
     /// A fake `op` script that fails for the reference `SECOND` and echoes

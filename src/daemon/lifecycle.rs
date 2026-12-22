@@ -16,6 +16,7 @@ use crate::platform::fs::{PrivateFile, ensure_private_dir};
 use crate::platform::ipc::{self, Endpoint, Listener};
 use crate::platform::process::{self, StopSignal};
 use crate::platform::{Detached, DirError};
+use crate::protocol::DaemonSettings;
 
 /// How long to keep trying for the pid lock while its holder isn't
 /// listening, which means it's starting or stopping.
@@ -42,6 +43,19 @@ pub struct Settings {
     pub max_entries: usize,
     /// Whether to keep all of its memory out of swap.
     pub lock_memory: bool,
+}
+
+impl Settings {
+    /// What a daemon started with these settings reports, and what a client
+    /// compares a running daemon's report with. The endpoint isn't part of
+    /// it, since it's how the client reached the daemon.
+    pub fn reported(&self) -> DaemonSettings {
+        DaemonSettings {
+            ttl_seconds: self.ttl.as_secs(),
+            max_entries: u64::try_from(self.max_entries).unwrap_or(u64::MAX),
+            lock_memory: self.lock_memory,
+        }
+    }
 }
 
 /// Why the daemon couldn't start.
@@ -180,6 +194,7 @@ async fn listen_and_serve(settings: Settings) -> Result<(), Error> {
     serve(
         listener,
         Cache::new(settings.ttl, settings.max_entries),
+        settings.reported(),
         stop.wait(),
     )
     .await;

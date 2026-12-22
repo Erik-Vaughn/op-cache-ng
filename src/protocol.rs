@@ -31,7 +31,7 @@ pub use io::{read_frame, write_frame};
 
 /// The protocol version this build speaks. It changes whenever an encoding
 /// does, other than the four that never change.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// This build's version, sent in `Hello` and `Welcome` so a mismatch can be
 /// reported.
@@ -45,10 +45,15 @@ const STATS: u8 = 4;
 const CLEAR: u8 = 5;
 const SHUTDOWN: u8 = 6;
 const FORGET: u8 = 7;
+const SETTINGS: u8 = 8;
 
 // The byte before each entry in `Values`: whether a value follows.
 const MISS: u8 = 0;
 const HIT: u8 = 1;
+
+// A yes or no, such as `lock_memory` in `Settings`.
+const NO: u8 = 0;
+const YES: u8 = 1;
 
 /// A message from the client to the daemon.
 #[derive(Debug)]
@@ -68,6 +73,8 @@ pub enum Request<'a> {
     Clear,
     /// Ask the daemon to drop the values cached under `keys`.
     Forget { keys: Vec<Key> },
+    /// Ask for the settings the daemon was started with.
+    Settings,
     /// Ask the daemon to exit.
     Shutdown,
 }
@@ -100,6 +107,7 @@ impl<'a> Request<'a> {
             Self::Stats => writer.put_u8(STATS),
             Self::Clear => writer.put_u8(CLEAR),
             Self::Shutdown => writer.put_u8(SHUTDOWN),
+            Self::Settings => writer.put_u8(SETTINGS),
             Self::Forget { keys } => {
                 writer.put_u8(FORGET);
                 writer.put_length(keys.len());
@@ -130,6 +138,7 @@ impl<'a> Request<'a> {
             STATS => Self::Stats,
             CLEAR => Self::Clear,
             SHUTDOWN => Self::Shutdown,
+            SETTINGS => Self::Settings,
             FORGET => Self::Forget {
                 keys: reader.read_list(Key::LEN, Reader::read_key)?,
             },
@@ -152,6 +161,19 @@ pub struct Stats {
     /// The keys looked up and not found, or found expired, since the cache
     /// was created or cleared.
     pub misses: u64,
+}
+
+/// The settings a daemon was started with, as the `Settings` response
+/// carries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonSettings {
+    /// How long a secret stays in the cache, in seconds.
+    pub ttl_seconds: u64,
+    /// How many secrets the cache holds at most.
+    pub max_entries: u64,
+    /// Whether it was asked to keep its memory out of swap, whether or not
+    /// that worked.
+    pub lock_memory: bool,
 }
 
 /// A message from the daemon to the client, answering a [`Request`].
@@ -178,6 +200,8 @@ pub enum Response<'a> {
     Cleared,
     /// Answer `Forget` once the values are dropped.
     Forgotten,
+    /// Answer `Settings` with what the daemon was started with.
+    Settings(DaemonSettings),
     /// Answer `Shutdown` before the daemon exits.
     ShuttingDown,
 }
@@ -221,6 +245,12 @@ impl<'a> Response<'a> {
             Self::Cleared => writer.put_u8(CLEAR),
             Self::ShuttingDown => writer.put_u8(SHUTDOWN),
             Self::Forgotten => writer.put_u8(FORGET),
+            Self::Settings(settings) => {
+                writer.put_u8(SETTINGS);
+                writer.put_u64(settings.ttl_seconds);
+                writer.put_u64(settings.max_entries);
+                writer.put_u8(if settings.lock_memory { YES } else { NO });
+            }
         })
     }
 
@@ -252,6 +282,15 @@ impl<'a> Response<'a> {
             CLEAR => Self::Cleared,
             SHUTDOWN => Self::ShuttingDown,
             FORGET => Self::Forgotten,
+            SETTINGS => Self::Settings(DaemonSettings {
+                ttl_seconds: reader.read_u64()?,
+                max_entries: reader.read_u64()?,
+                lock_memory: match reader.read_u8()? {
+                    NO => false,
+                    YES => true,
+                    byte => return Err(Error::BadFlag(byte)),
+                },
+            }),
             tag => return Err(Error::UnknownTag(tag)),
         };
         reader.finish()?;
@@ -330,6 +369,8 @@ pub enum Error {
     UnknownTag(u8),
     /// A presence byte in `Values` is neither 0 nor 1.
     BadPresence(u8),
+    /// A yes-or-no byte is neither 0 nor 1.
+    BadFlag(u8),
     /// A build string isn't valid UTF-8.
     NotUtf8,
 }
@@ -342,6 +383,7 @@ impl fmt::Display for Error {
             Self::TrailingBytes => f.write_str("the message has bytes left over"),
             Self::UnknownTag(_) => f.write_str("the message has an unknown tag"),
             Self::BadPresence(_) => f.write_str("a presence byte is neither 0 nor 1"),
+            Self::BadFlag(_) => f.write_str("a yes-or-no byte is neither 0 nor 1"),
             Self::NotUtf8 => f.write_str("a build string isn't valid UTF-8"),
         }
     }
@@ -356,8 +398,8 @@ mod tests {
     use tokio::io::BufWriter;
 
     use super::{
-        BUILD, Error, HEADER_LEN, MAX_PAYLOAD, PROTOCOL, Request, Response, SecretBytes, Stats,
-        ValuesBudget, payload_len, read_frame, write_frame,
+        BUILD, DaemonSettings, Error, HEADER_LEN, MAX_PAYLOAD, PROTOCOL, Request, Response,
+        SecretBytes, Stats, ValuesBudget, payload_len, read_frame, write_frame,
     };
     use crate::key::Key;
     use crate::testing::SAMPLES;
@@ -371,6 +413,7 @@ mod tests {
             (Error::TooLarge(123_456_789), "123456789"),
             (Error::UnknownTag(231), "231"),
             (Error::BadPresence(247), "247"),
+            (Error::BadFlag(239), "239"),
         ] {
             let message = error.to_string();
             assert!(!message.contains(sent), "{message:?} shows {sent}");
@@ -398,6 +441,7 @@ mod tests {
             Request::Shutdown,
             Request::Forget { keys: vec![] },
             Request::Forget { keys: vec![A, B] },
+            Request::Settings,
         ]
     }
 
@@ -427,6 +471,16 @@ mod tests {
             Response::Cleared,
             Response::ShuttingDown,
             Response::Forgotten,
+            Response::Settings(DaemonSettings {
+                ttl_seconds: 1,
+                max_entries: u64::MAX,
+                lock_memory: false,
+            }),
+            Response::Settings(DaemonSettings {
+                ttl_seconds: u64::MAX,
+                max_entries: 2,
+                lock_memory: true,
+            }),
         ]
     }
 
@@ -562,6 +616,23 @@ mod tests {
             [&[0, 0, 0, 37, 7, 0, 0, 0, 1][..], &[0xaa; 32]].concat()
         );
         assert_eq!(*Response::Forgotten.encode().unwrap(), [0, 0, 0, 1, 7]);
+
+        assert_eq!(*Request::Settings.encode().unwrap(), [0, 0, 0, 1, 8]);
+        let settings = Response::Settings(DaemonSettings {
+            ttl_seconds: 900,
+            max_entries: 1000,
+            lock_memory: true,
+        });
+        assert_eq!(
+            *settings.encode().unwrap(),
+            [
+                &[0, 0, 0, 18, 8][..],
+                &900u64.to_be_bytes(),
+                &1000u64.to_be_bytes(),
+                &[1]
+            ]
+            .concat()
+        );
     }
 
     #[test]
@@ -657,7 +728,7 @@ mod tests {
 
     #[test]
     fn unknown_tags_are_rejected() {
-        for tag in [0, 8, 255] {
+        for tag in [0, 9, 255] {
             assert_eq!(Request::decode(&[tag]), Err(Error::UnknownTag(tag)));
             assert_eq!(Response::decode(&[tag]), Err(Error::UnknownTag(tag)));
         }
@@ -670,6 +741,15 @@ mod tests {
                 Response::decode(&[2, 0, 0, 0, 1, byte]),
                 Err(Error::BadPresence(byte))
             );
+        }
+    }
+
+    #[test]
+    fn flag_bytes_must_be_0_or_1() {
+        for byte in [2, 255] {
+            let mut payload = [0; 18];
+            (payload[0], payload[17]) = (8, byte);
+            assert_eq!(Response::decode(&payload), Err(Error::BadFlag(byte)));
         }
     }
 

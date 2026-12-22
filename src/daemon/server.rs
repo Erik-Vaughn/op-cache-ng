@@ -18,7 +18,8 @@ use super::log::log;
 use crate::key::Key;
 use crate::platform::ipc::{self, Listener, ServerStream};
 use crate::protocol::{
-    self, BUILD, PROTOCOL, Request, Response, SecretBytes, ValuesBudget, read_frame, write_frame,
+    self, BUILD, DaemonSettings, PROTOCOL, Request, Response, SecretBytes, ValuesBudget,
+    read_frame, write_frame,
 };
 use crate::secret::Secret;
 
@@ -34,19 +35,26 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Why a request from a client of another protocol closes its connection.
 const ONLY_SHUTDOWN: &str = "a client of another protocol can only ask the daemon to stop";
 
-/// Serve connections from `listener` out of `cache` until a client asks the
+/// Serve connections from `listener` out of `cache`, reporting `settings` to
+/// a client that asks for them, until a client asks the
 /// daemon to stop, `stop` completes, or the listener's socket is deleted or
 /// replaced, since then no client can reach this daemon. Then it closes every
 /// connection, clears the cache and drops the listener, so the daemon is no
 /// longer listening and holds no secrets.
-pub async fn serve(listener: Listener, cache: Cache, stop: impl Future<Output = ()>) {
-    serve_with_interval(listener, cache, stop, MAINTENANCE_INTERVAL).await;
+pub async fn serve(
+    listener: Listener,
+    cache: Cache,
+    settings: DaemonSettings,
+    stop: impl Future<Output = ()>,
+) {
+    serve_with_interval(listener, cache, settings, stop, MAINTENANCE_INTERVAL).await;
 }
 
 /// [`serve`], running maintenance every `maintenance_interval`.
 async fn serve_with_interval(
     mut listener: Listener,
     cache: Cache,
+    settings: DaemonSettings,
     stop: impl Future<Output = ()>,
     maintenance_interval: Duration,
 ) {
@@ -90,7 +98,7 @@ async fn serve_with_interval(
             }
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
-                    connections.spawn(connection(stream, Arc::clone(&cache)));
+                    connections.spawn(connection(stream, Arc::clone(&cache), settings));
                 }
                 Err(error) => {
                     log!("couldn't accept a connection: {error}");
@@ -157,12 +165,16 @@ impl From<protocol::Error> for Closed {
 /// Windows runs at another elevation level, is dropped before anything is
 /// read from it. A connection that fails is logged, without anything the
 /// client sent, and closed, and the others carry on.
-async fn connection(mut stream: ServerStream, cache: Arc<Mutex<Cache>>) -> Ended {
+async fn connection(
+    mut stream: ServerStream,
+    cache: Arc<Mutex<Cache>>,
+    settings: DaemonSettings,
+) -> Ended {
     if let Err(error) = ipc::verify_client(&stream) {
         log!("refused a connection: {error}");
         return Ended::Closed;
     }
-    match converse(&mut stream, &cache).await {
+    match converse(&mut stream, &cache, settings).await {
         Ok(ended) => ended,
         Err(error) => {
             log!("closed a connection: {error}");
@@ -188,7 +200,11 @@ fn loggable_build(build: &str) -> String {
 /// The first request has to be `Hello`. A client of another protocol gets
 /// its `Welcome`, so it can tell the versions differ, and after that can only
 /// ask the daemon to stop, so it can replace the daemon with its own version.
-async fn converse(stream: &mut ServerStream, cache: &Mutex<Cache>) -> Result<Ended, Closed> {
+async fn converse(
+    stream: &mut ServerStream,
+    cache: &Mutex<Cache>,
+    settings: DaemonSettings,
+) -> Result<Ended, Closed> {
     let Some(hello) = read_frame(stream).await? else {
         return Ok(Ended::Closed);
     };
@@ -248,6 +264,7 @@ async fn converse(stream: &mut ServerStream, cache: &Mutex<Cache>) -> Result<End
                 lock(cache).forget(&keys);
                 Response::Forgotten.encode()?
             }
+            Request::Settings => Response::Settings(settings).encode()?,
         };
         write_frame(stream, &response).await?;
     }
@@ -287,7 +304,7 @@ mod tests {
         BUILD, MAX_PAYLOAD, PROTOCOL, Request, Response, SecretBytes, Stats, read_frame,
         write_frame,
     };
-    use crate::testing::{SAMPLES, TempEndpoint, hit, key, test_cache, within};
+    use crate::testing::{SAMPLES, TempEndpoint, hit, key, test_cache, test_settings, within};
 
     #[test]
     fn a_long_build_string_is_cut_for_the_log() {
@@ -597,6 +614,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_are_those_the_daemon_was_given() {
+        let test = Test::new();
+        test.serve(future::pending(), async {
+            let mut stream = test.connect().await;
+            let settings = Response::Settings(test_settings());
+            ask(&mut stream, Request::Settings, settings).await;
+            shut_down(&mut stream).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn shutdown_closes_every_connection_and_stops_listening() {
         let test = Test::new();
         let mut open = test
@@ -624,6 +653,7 @@ mod tests {
         within(serve_with_interval(
             listener,
             cache,
+            test_settings(),
             future::pending(),
             Duration::from_millis(10),
         ))
@@ -638,6 +668,7 @@ mod tests {
         let daemon = serve_with_interval(
             listener,
             cache,
+            test_settings(),
             future::pending(),
             Duration::from_millis(10),
         );

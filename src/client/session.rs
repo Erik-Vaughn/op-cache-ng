@@ -11,7 +11,8 @@ use crate::key::Key;
 use crate::platform::Untrusted;
 use crate::platform::ipc::{self, ClientStream, Endpoint};
 use crate::protocol::{
-    self, BUILD, PROTOCOL, Request, Response, SecretBytes, Stats, read_frame, write_frame,
+    self, BUILD, DaemonSettings, PROTOCOL, Request, Response, SecretBytes, Stats, read_frame,
+    write_frame,
 };
 use crate::secret::Secret;
 
@@ -164,6 +165,15 @@ impl Session {
         .await
     }
 
+    /// Ask for the settings the daemon was started with.
+    pub async fn settings(&mut self) -> Result<DaemonSettings, Error> {
+        self.request(&Request::Settings, |response| match *response {
+            Response::Settings(settings) => Some(Ok(settings)),
+            _ => None,
+        })
+        .await
+    }
+
     /// Ask the daemon to drop every cached value.
     pub async fn clear(&mut self) -> Result<(), Error> {
         self.request(&Request::Clear, |response| {
@@ -266,6 +276,7 @@ pub(crate) fn request_name(request: &Request<'_>) -> &'static str {
         Request::Stats => "Stats",
         Request::Clear => "Clear",
         Request::Forget { .. } => "Forget",
+        Request::Settings => "Settings",
         Request::Shutdown => "Shutdown",
     }
 }
@@ -278,6 +289,7 @@ fn response_name(response: &Response<'_>) -> &'static str {
         Response::Stats(_) => "Stats",
         Response::Cleared => "Cleared",
         Response::Forgotten => "Forgotten",
+        Response::Settings(_) => "Settings",
         Response::ShuttingDown => "ShuttingDown",
     }
 }

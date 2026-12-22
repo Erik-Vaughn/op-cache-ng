@@ -1,6 +1,6 @@
 //! Opening the session of a command that reads secrets. When no daemon is
-//! listening, this starts one, and a daemon of another version is stopped
-//! and replaced. Commands that only look at or stop the daemon open a
+//! listening, this starts one, and a daemon of another version, or one
+//! started with other settings, is stopped and replaced. Commands that only look at or stop the daemon open a
 //! [`Session`] directly instead, so they never start one.
 
 use std::env;
@@ -29,9 +29,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Open a session with the daemon at the config's endpoint. When none is
 /// listening, this starts one by running `exe`, the op-cache program, with
 /// the config's settings, and waits for it to listen. A daemon of another
-/// version is asked to stop first, and then replaced the same way. A daemon
-/// that another client started at the same moment may win the race, and it's
-/// used whatever its version.
+/// version, or one whose settings differ from the config's, is asked to stop
+/// first, and then replaced the same way. A daemon that another client
+/// started at the same moment may win the race, and it's used whatever its
+/// version and settings.
 ///
 /// Any other error, such as a daemon that isn't trusted, is returned as it
 /// is, and no daemon is started.
@@ -41,10 +42,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// moment could get it too.
 pub async fn open(exe: &Path, config: &Config) -> Result<Session, Error> {
     let endpoint = &config.daemon.endpoint;
-    match Session::try_open(endpoint).await.map_err(Error::Session)? {
-        Some(session) if session.daemon().is_this_version() => return Ok(session),
-        Some(session) => stop(session, endpoint, STOP_TIMEOUT).await?,
-        None => {}
+    if let Some(mut session) = Session::try_open(endpoint).await.map_err(Error::Session)? {
+        // Only a daemon of this version is sure to answer `Settings`.
+        if session.daemon().is_this_version()
+            && session.settings().await.map_err(Error::Session)? == config.daemon.reported()
+        {
+            return Ok(session);
+        }
+        stop(session, endpoint, STOP_TIMEOUT).await?;
     }
     start(exe, config).await
 }
@@ -106,7 +111,8 @@ fn daemon_env() -> Vec<(OsString, OsString)> {
 /// session with it. `launched` is the daemon this client started, and `log`
 /// its log, which the errors point to.
 ///
-/// The session is returned whatever the daemon's version. Another client may
+/// The session is returned whatever the daemon's version and settings.
+/// Another client may
 /// have started a daemon at the same moment, and if that one won the race,
 /// replacing it would only start the race again.
 async fn wait_for_daemon(
@@ -239,8 +245,10 @@ mod tests {
     use crate::platform::ipc::{self, Endpoint, Listener};
     use crate::platform::process::{self, Launched};
     use crate::platform::tests::{shell, test_endpoint, wait_for_exit};
-    use crate::protocol::Response;
-    use crate::testing::{answer, fake_daemon, other_version, real_daemon, test_config, within};
+    use crate::protocol::{DaemonSettings, Response};
+    use crate::testing::{
+        answer, fake_daemon, other_version, real_daemon, test_config, welcome, within,
+    };
 
     /// A wait short enough to run out within a test.
     const SHORT: Duration = Duration::from_millis(100);
@@ -596,5 +604,31 @@ mod tests {
 
         assert_eq!(received, ["Hello", "Shutdown"]);
         test.assert_stand_in_ran(&result.unwrap_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_replaces_a_daemon_with_other_settings() {
+        let others: [fn(&mut DaemonSettings); 3] = [
+            |settings| settings.ttl_seconds += 1,
+            |settings| settings.max_entries += 1,
+            |settings| settings.lock_memory = true,
+        ];
+        for change in others {
+            let test = Test::new();
+            let mut settings = test.config.daemon.reported();
+            change(&mut settings);
+            let answers = vec![
+                welcome(),
+                answer(Response::Settings(settings)),
+                answer(Response::ShuttingDown),
+            ];
+
+            let (result, received) =
+                fake_daemon(test.endpoint(), answers, false, test.open_with_stand_in()).await;
+
+            assert_eq!(received, ["Hello", "Settings", "Shutdown"], "{settings:?}");
+            test.assert_stand_in_ran(&result.unwrap_err());
+        }
     }
 }

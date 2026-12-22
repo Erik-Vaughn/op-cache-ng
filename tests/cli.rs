@@ -417,6 +417,33 @@ fn daemon_pid(sandbox: &Sandbox) -> u32 {
 }
 
 #[test]
+fn daemon_is_restarted_when_the_configs_settings_change() {
+    let sandbox = Sandbox::new();
+    sandbox.stdout(&["read", "op://vault/item/field"]);
+    let old = daemon_pid(&sandbox);
+    let mut config = fs::read_to_string(sandbox.config()).unwrap();
+    config.push_str("ttl_seconds = 60\n");
+    fs::write(sandbox.config(), config).unwrap();
+
+    let status = sandbox.stdout(&["status"]);
+    assert!(
+        status.contains("restarted with the config's settings"),
+        "{status}"
+    );
+    assert_eq!(daemon_pid(&sandbox), old);
+
+    // The restart empties the cache, so op reads the secret again, and only
+    // once: the new daemon has the settings, so it's used as it is.
+    for _ in 0..2 {
+        sandbox.stdout(&["read", "op://vault/item/field"]);
+    }
+    assert_ne!(daemon_pid(&sandbox), old);
+    assert_eq!(sandbox.op_calls(), 2);
+    let status = sandbox.stdout(&["status"]);
+    assert!(!status.contains("restarted"), "{status}");
+}
+
+#[test]
 fn read_prints_the_secret_and_caches_it() {
     let sandbox = Sandbox::new();
 

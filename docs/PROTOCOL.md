@@ -1,6 +1,6 @@
 # Protocol
 
-How the `op-cache` client and its daemon talk to each other. This is protocol version 2. Only op-cache uses it, and it can change between releases (see [Versions](#versions)). op-cache 0.x speaks a different protocol on a different socket or pipe, so it never talks to this one.
+How the `op-cache` client and its daemon talk to each other. This is protocol version 3. Only op-cache uses it, and it can change between releases (see [Versions](#versions)). op-cache 0.x speaks a different protocol on a different socket or pipe, so it never talks to this one.
 
 ## Connections
 
@@ -17,12 +17,14 @@ A command opens one connection and sends every request over it:
 
 | Command | Requests after `Hello` |
 |---|---|
-| `read`, `run`, `inject` | `Lookup`, then `Store` if `op` read anything that can be cached |
-| `read`, `run`, `inject` with `--refresh` | `Forget`, then `Store` if `op` read anything that can be cached |
-| `status` | none |
+| `read`, `run`, `inject` | `Settings`, `Lookup`, then `Store` if `op` read anything that can be cached |
+| `read`, `run`, `inject` with `--refresh` | `Settings`, `Forget`, then `Store` if `op` read anything that can be cached |
+| `status` | `Settings` |
 | `stats` | `Stats` |
 | `clear` | `Clear` |
 | `stop` | `Shutdown` |
+
+A command that just started the daemon doesn't send `Settings`, and neither does `status` to a daemon of another version.
 
 `read` and `run` don't connect when none of their references can be cached.
 
@@ -61,6 +63,7 @@ Secret values are `bytes`, kept exactly as they are, whether empty, holding NUL 
 | 5 | `Clear` | `Cleared` |
 | 6 | `Shutdown` | `ShuttingDown` |
 | 7 | `Forget` | `Forgotten` |
+| 8 | `Settings` | `Settings` |
 
 The examples show whole frames in hex, header first. `aa…` stands for a key of 32 `aa` bytes.
 
@@ -70,7 +73,7 @@ Every connection starts with `Hello`, and the daemon answers it with `Welcome` w
 
 | `Hello` field | Type | Holds |
 |---|---|---|
-| protocol | `u32` | the client's protocol version, 2 |
+| protocol | `u32` | the client's protocol version, 3 |
 | build | `string` | the client's op-cache version, such as `0.1.0` |
 
 | `Welcome` field | Type | Holds |
@@ -189,13 +192,31 @@ Forgotten
 00 00 00 01  07
 ```
 
+### `Settings`
+
+The `Settings` request has no fields. The response has what the daemon was started with:
+
+| Field | Type | Holds |
+|---|---|---|
+| ttl_seconds | `u64` | how long a secret is kept, in seconds |
+| max_entries | `u64` | how many secrets are kept at most |
+| lock_memory | `u8` | `1` if the daemon was asked to lock its memory, whether or not that worked, or `0`. Any other byte is an error |
+
+```
+Settings
+00 00 00 01  08
+
+Settings { ttl_seconds: 900, max_entries: 1000, lock_memory: true }
+00 00 00 12  08  00 00 00 00 00 00 03 84  00 00 00 00 00 00 03 e8  01
+```
+
 ## Versions
 
 The protocol version changes whenever an encoding does. The exceptions are `Hello`, `Welcome`, `Shutdown` and `ShuttingDown`, whose encodings never change, so a client of any version can learn any daemon's version and stop it.
 
 When a client speaks another protocol, the daemon logs the client's protocol and build, with the build cut to 64 characters, and answers its `Hello`. After that it takes only `Shutdown`, and any other request closes the connection. A client sends nothing but `Shutdown` to a daemon of another protocol.
 
-`read` and `run` use a daemon only when its protocol and build both match the client's. Otherwise they stop it and start their own, which empties the cache. Because builds are compared too, a client that finds a daemon already listening uses it only if it runs the same code. When two clients start a daemon at the same moment, each uses whichever daemon starts listening, even one of another build, so they don't keep replacing each other's. The next `read` or `run` then replaces a daemon of another build.
+`read` and `run` use a daemon only when its protocol and build both match the client's, and its settings match the client's config. Otherwise they stop it and start their own, which empties the cache. Because builds are compared too, a client that finds a daemon already listening uses it only if it runs the same code. When two clients start a daemon at the same moment, each uses whichever daemon starts listening, even one of another build or with other settings, so they don't keep replacing each other's. The next `read` or `run` then replaces such a daemon.
 
 The other commands work like this:
 
