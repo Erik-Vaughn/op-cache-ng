@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use crate::cli::FileMode;
-use crate::commands::Error;
+use crate::commands::{Error, report};
 use crate::platform::fs::{keep_access, replace};
 
 /// How many names are tried for a temporary file before giving up.
@@ -228,8 +228,15 @@ fn replace_contents(
     fill(&mut file)?;
     file.sync_all()?;
     drop(file);
-    replace(&temp, &target)?;
+    let leftover = replace(&temp, &target)?;
     unfinished.keep();
+    if let Some((backup, error)) = leftover {
+        report(&format_args!(
+            "couldn't remove {}, which holds the old contents of {}: {error}",
+            backup.display(),
+            path.display()
+        ));
+    }
     Ok(())
 }
 

@@ -194,8 +194,9 @@ pub fn keep_access(_new: &File, _old: &fs::Metadata) -> io::Result<()> {
 }
 
 /// Move the closed file at `new` to `target`, in place of the file there,
-/// whose access list and attributes it takes.
-pub fn replace(new: &Path, target: &Path) -> io::Result<()> {
+/// whose access list and attributes it takes. When that works but the copy of
+/// the old file can't be removed, returns the copy's path and why.
+pub fn replace(new: &Path, target: &Path) -> io::Result<Option<(PathBuf, io::Error)>> {
     // Without a backup, a failure partway can leave no file at `target`.
     let backup = new.with_extension("old");
     let [wide_target, wide_new, wide_backup] = [target, new, &backup].map(|p| wide(p.as_os_str()));
@@ -213,16 +214,20 @@ pub fn replace(new: &Path, target: &Path) -> io::Result<()> {
     });
     match replaced {
         // The old contents, which there's no more use for.
-        Ok(()) => {
-            let _ = fs::remove_file(&backup);
-        }
+        Ok(()) => Ok(fs::remove_file(&backup).err().map(|error| (backup, error))),
         // The old file may have been left under the backup's name.
-        Err(_) if !target.exists() => {
-            let _ = fs::rename(&backup, target);
-        }
-        Err(_) => {}
+        Err(error) if !target.exists() && backup.exists() => match fs::rename(&backup, target) {
+            Ok(()) => Err(error),
+            Err(restore) => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}; its old contents are in {}, which couldn't be moved back: {restore}",
+                    backup.display()
+                ),
+            )),
+        },
+        Err(error) => Err(error),
     }
-    replaced
 }
 
 /// A file in the private folder, such as the pid file or the log. Writes always

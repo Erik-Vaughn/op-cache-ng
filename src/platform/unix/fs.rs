@@ -85,9 +85,11 @@ pub fn keep_access(new: &File, old: &Metadata) -> io::Result<()> {
     new.set_permissions(Permissions::from_mode(old.mode() & 0o777))
 }
 
-/// Move the file at `new` to `target`, in place of what's there.
-pub fn replace(new: &Path, target: &Path) -> io::Result<()> {
-    fs::rename(new, target)
+/// Move the file at `new` to `target`, in place of what's there. This leaves
+/// no copy of the old file, so it returns `None`.
+pub fn replace(new: &Path, target: &Path) -> io::Result<Option<(PathBuf, io::Error)>> {
+    fs::rename(new, target)?;
+    Ok(None)
 }
 
 /// A file only the current user can read or write, such as the pid file or
