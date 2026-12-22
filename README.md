@@ -150,7 +150,7 @@ Cache Statistics:
   Hit Rate: 50.0%
 
 $ op-cache status
-daemon running (pid 4242, version 0.2.0)
+daemon running (pid 4242, version 0.3.0)
 ```
 
 Before the first lookup, `stats` shows `Hit Rate: n/a`, since `0.0%` would suggest every lookup missed.
