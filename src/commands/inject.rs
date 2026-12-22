@@ -25,13 +25,10 @@ pub const MAX_LEN: u64 = 16 * 1024 * 1024;
 pub async fn run(config: Config, args: InjectArgs) -> Result<(), Error> {
     let bytes = read_template(args.in_file.as_deref())?;
     let template = Template::parse(&bytes).map_err(Error::Template)?;
-    // Refuse before anything is read, so a file that's in the way isn't found
-    // out after the secrets are. It's checked again as it's created.
-    if let Some(path) = args.out_file.as_deref()
-        && !args.force
-        && path.exists()
-    {
-        return Err(Error::OutputExists(path.to_owned()));
+    // Before anything is read, so an output file that can't be made isn't
+    // found out after the secrets are.
+    if let Some(path) = args.out_file.as_deref() {
+        output::check(path, args.force)?;
     }
     let secrets = if template.references().is_empty() {
         Vec::new()

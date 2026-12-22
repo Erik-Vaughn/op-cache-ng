@@ -13,6 +13,51 @@ use crate::platform::fs::{keep_access, replace};
 /// How many names are tried for a temporary file before giving up.
 const TEMP_ATTEMPTS: u32 = 100;
 
+/// How many links are followed to where a new file would be made.
+const MAX_LINKS: u32 = 40;
+
+/// Fail if [`write`] is bound to: without `force`, when something is at
+/// `path`, a symlink that leads nowhere included, and when the folder the file
+/// goes in isn't there. `write` can still fail after this passes.
+pub fn check(path: &Path, force: bool) -> Result<(), Error> {
+    if !force && (path.exists() || path.is_symlink()) {
+        return Err(Error::OutputExists(path.to_owned()));
+    }
+    if names_a_descriptor(path) {
+        return Ok(());
+    }
+    // A link that leads nowhere has the file made where it points.
+    let mut target = path.to_owned();
+    if !path.exists() {
+        for _ in 0..MAX_LINKS {
+            let Ok(next) = fs::read_link(&target) else {
+                break;
+            };
+            target = target.parent().unwrap_or(Path::new("")).join(next);
+        }
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    fs::metadata(parent)
+        .and_then(|metadata| {
+            if metadata.is_dir() {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotADirectory))
+            }
+        })
+        .map_err(|error| Error::OutputFile {
+            path: path.to_owned(),
+            error,
+        })
+}
+
 /// Write the file at `path` with what `fill` puts in it.
 ///
 /// Without `force` the file must be new, which is checked as it's created, so

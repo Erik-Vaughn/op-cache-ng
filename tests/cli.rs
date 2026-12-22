@@ -1568,6 +1568,54 @@ fn inject_writes_nothing_when_a_secret_cant_be_read() {
 
 #[cfg(unix)]
 #[test]
+fn inject_reports_a_missing_output_folder_before_reading_anything() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.dir.path().join("missing").join("out.txt");
+    let out = out.to_str().unwrap();
+    let template = format!("{{{{ {REFERENCE} }}}}");
+
+    for args in [
+        &["inject", "-o", out][..],
+        &["inject", "--force", "-o", out],
+    ] {
+        let output = sandbox.run_with_stdin(args, template.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_one_line(output.stderr, "op-cache: can't write ");
+    }
+
+    assert_eq!(sandbox.op_calls(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_checks_where_a_dangling_output_link_leads_before_reading() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = Sandbox::new();
+    let link = sandbox.dir.path().join("link");
+    let link_arg = link.to_str().unwrap();
+    let template = format!("{{{{ {REFERENCE} }}}}");
+    symlink("missing/out.txt", &link).unwrap();
+
+    for args in [
+        &["inject", "-o", link_arg][..],
+        &["inject", "--force", "-o", link_arg],
+    ] {
+        let output = sandbox.run_with_stdin(args, template.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+    }
+    assert_eq!(sandbox.op_calls(), 0);
+
+    // With the folder there, `--force` makes the file the link leads to.
+    fs::create_dir(sandbox.dir.path().join("missing")).unwrap();
+    let args = ["inject", "--force", "-o", link_arg];
+    let output = sandbox.run_with_stdin(&args, template.as_bytes());
+    assert!(output.status.success(), "{output:?}");
+    let target = sandbox.dir.path().join("missing/out.txt");
+    assert_eq!(fs::read_to_string(target).unwrap(), SECRET);
+}
+
+#[test]
 fn inject_with_no_references_reads_nothing_and_copies_the_template() {
     let sandbox = Sandbox::with_op(&echo_op());
     let template = b"plain \xff text with op://v/i/f and a stray }}\n";
