@@ -18,7 +18,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReplaceFileW,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -185,6 +185,44 @@ fn grants_only(path: &Path, user: &str) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Nothing to do: `replace` gives the new file the access list of the one it
+/// replaces.
+pub fn keep_access(_new: &File, _old: &fs::Metadata) -> io::Result<()> {
+    Ok(())
+}
+
+/// Move the closed file at `new` to `target`, in place of the file there,
+/// whose access list and attributes it takes.
+pub fn replace(new: &Path, target: &Path) -> io::Result<()> {
+    // Without a backup, a failure partway can leave no file at `target`.
+    let backup = new.with_extension("old");
+    let [wide_target, wide_new, wide_backup] = [target, new, &backup].map(|p| wide(p.as_os_str()));
+    let (wide_target, wide_new, wide_backup) = (wide_target?, wide_new?, wide_backup?);
+    // SAFETY: the paths are NUL-terminated, and the reserved pointers null.
+    let replaced = check(unsafe {
+        ReplaceFileW(
+            wide_target.as_ptr(),
+            wide_new.as_ptr(),
+            wide_backup.as_ptr(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+    });
+    match replaced {
+        // The old contents, which there's no more use for.
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+        }
+        // The old file may have been left under the backup's name.
+        Err(_) if !target.exists() => {
+            let _ = fs::rename(&backup, target);
+        }
+        Err(_) => {}
+    }
+    replaced
 }
 
 /// A file in the private folder, such as the pid file or the log. Writes always

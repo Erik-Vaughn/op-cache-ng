@@ -1,14 +1,16 @@
 //! `op-cache inject`, which fills in a template with secrets.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 use super::{Error, print, resolve_references};
-use crate::cli::{FileMode, InjectArgs};
+use crate::cli::InjectArgs;
 use crate::client::resolve::Cache;
 use crate::config::Config;
 use crate::template::Template;
+
+mod output;
 
 /// The most a template may hold, as a `--env-file` is limited, so a mistaken
 /// path to a huge file or device isn't read to the end.
@@ -43,17 +45,10 @@ pub async fn run(config: Config, args: InjectArgs) -> Result<(), Error> {
         .await?
     };
     match args.out_file.as_deref() {
-        Some(path) => {
-            // Made only now, so a failed read leaves no empty file behind.
-            let mut file = create_output(path, args.force, args.file_mode)?;
-            template
-                .write(&secrets, &mut file)
-                .and_then(|()| file.sync_all())
-                .map_err(|error| Error::OutputFile {
-                    path: path.to_owned(),
-                    error,
-                })
-        }
+        // Made only now, so a failed read leaves no empty file behind.
+        Some(path) => output::write(path, args.force, args.file_mode, |file| {
+            template.write(&secrets, file)
+        }),
         None => template.write(&secrets, &mut Stdout).map_err(Error::Output),
     }
 }
@@ -93,32 +88,4 @@ fn read_template(path: Option<&Path>) -> Result<Vec<u8>, Error> {
         return Err(Error::TemplateTooLarge);
     }
     Ok(bytes)
-}
-
-/// Open the file at `path` for writing. Without `force` it must be new, which
-/// is checked as it's created, so a file made in the meantime isn't
-/// overwritten. A new file has permissions `mode` on Unix. An existing file
-/// that's replaced keeps the permissions it had.
-fn create_output(path: &Path, force: bool, mode: FileMode) -> Result<File, Error> {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode.0);
-    #[cfg(not(unix))]
-    let _ = mode;
-    options.open(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            Error::OutputExists(path.to_owned())
-        } else {
-            Error::OutputFile {
-                path: path.to_owned(),
-                error,
-            }
-        }
-    })
 }

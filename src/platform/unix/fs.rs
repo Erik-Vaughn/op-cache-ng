@@ -1,10 +1,10 @@
 //! Files on Unix: the directory the config is in, and for the daemon, a
 //! directory no other user can use and the private files in it.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use super::{effective_uid, os};
@@ -68,6 +68,26 @@ fn dir_problem(
     } else {
         None
     }
+}
+
+/// Give `new` the owner, group and permissions of the file `old` describes,
+/// which `new` is to replace.
+pub fn keep_access(new: &File, old: &Metadata) -> io::Result<()> {
+    let meta = new.metadata()?;
+    if (meta.uid(), meta.gid()) != (old.uid(), old.gid()) {
+        fchown(new, Some(old.uid()), Some(old.gid())).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("can't keep its owner and group: {error}"),
+            )
+        })?;
+    }
+    new.set_permissions(Permissions::from_mode(old.mode() & 0o777))
+}
+
+/// Move the file at `new` to `target`, in place of what's there.
+pub fn replace(new: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(new, target)
 }
 
 /// A file only the current user can read or write, such as the pid file or
