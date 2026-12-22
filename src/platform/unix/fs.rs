@@ -86,8 +86,9 @@ pub fn keep_access(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
     new.set_permissions(Permissions::from_mode(meta.mode() & 0o777))
 }
 
-/// Unix needs no special access to change a file's permissions.
-pub fn allow_keep_access(_options: &mut OpenOptions) {}
+/// Creating a file that's to replace another takes nothing special on Unix:
+/// `keep_access` does all there is to do.
+pub fn prepare_replacement(_options: &mut OpenOptions, _old: Option<&Metadata>) {}
 
 /// Give `new` the access ACL of `old`, or none if `old` has none.
 fn keep_acl(new: &File, old: &File) -> io::Result<()> {
@@ -120,13 +121,6 @@ fn keep_acl(new: &File, old: &File) -> io::Result<()> {
         kept => kept
             .map_err(|error| io::Error::new(error.kind(), format!("can't keep its ACL: {error}"))),
     }
-}
-
-/// Move the file at `new` to `target`, in place of what's there. This leaves
-/// no copy of the old file, so it returns `None`.
-pub fn replace(new: &Path, target: &Path) -> io::Result<Option<(PathBuf, io::Error)>> {
-    fs::rename(new, target)?;
-    Ok(None)
 }
 
 /// A file only the current user can read or write, such as the pid file or
