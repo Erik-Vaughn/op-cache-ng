@@ -16,7 +16,8 @@
 //! - Outside single quotes `$NAME`, `${NAME}` and `${NAME:-default}` stand
 //!   for a variable. It is the last one set above it in the same file, else
 //!   one in the environment, else nothing (or the default, which has no
-//!   spaces and isn't expanded in turn).
+//!   spaces and isn't expanded in turn). Unlike a name being set, a name
+//!   after `$` may start with a digit, so `$5w` is the variable `5w`.
 //! - After a quoted value only whitespace and a comment may follow.
 //! - A name set twice has the last value.
 //!
@@ -562,6 +563,18 @@ mod tests {
         assert_eq!(value("a$"), "a$");
         assert_eq!(value("a$$b"), "a$");
         assert_eq!(value("$-x"), "$-x");
+    }
+
+    #[test]
+    fn a_name_after_a_dollar_can_start_with_a_digit() {
+        assert_eq!(value("pa$5w0rd"), "pa");
+        assert_eq!(value(r#""pa$5w0rd""#), "pa");
+        assert_eq!(value("'pa$5w0rd'"), "pa$5w0rd");
+        assert_eq!(value(r"pa\$5w0rd"), "pa$5w0rd");
+        assert_eq!(
+            parse("A=a${1}b", |name| (name == "1").then(|| "one".into())).unwrap()[0].1,
+            "aoneb"
+        );
     }
 
     #[test]
