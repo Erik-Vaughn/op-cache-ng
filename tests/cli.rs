@@ -1627,6 +1627,24 @@ fn inject_forced_onto_a_folder_fails_before_reading_anything() {
     assert_eq!(sandbox.op_calls(), 0);
 }
 
+#[test]
+fn inject_to_a_missing_folder_named_with_a_separator_fails_before_reading_anything() {
+    let sandbox = Sandbox::new();
+    let out = format!("{}/", sandbox.dir.path().join("missing").display());
+    let template = format!("{{{{ {REFERENCE} }}}}");
+
+    for args in [
+        &["inject", "-o", &out][..],
+        &["inject", "--force", "-o", &out],
+    ] {
+        let output = sandbox.run_with_stdin(args, template.as_bytes());
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_one_line(output.stderr, "op-cache: can't write ");
+    }
+
+    assert_eq!(sandbox.op_calls(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn inject_finds_an_output_it_cant_write_before_reading_anything() {

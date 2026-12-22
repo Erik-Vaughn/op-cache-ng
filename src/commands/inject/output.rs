@@ -61,6 +61,12 @@ fn try_create(path: &Path) -> io::Result<()> {
         };
         target = target.parent().unwrap_or(Path::new("")).join(next);
     }
+    // A separator at the end names a folder. `parent` and `file_name` leave it
+    // out, so a temporary file could be made all the same.
+    let last = target.as_os_str().as_encoded_bytes().last();
+    if last.is_some_and(|&byte| std::path::is_separator(byte.into())) {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
     let Some(parent) = target.parent() else {
         return Ok(());
     };

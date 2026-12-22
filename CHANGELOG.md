@@ -13,7 +13,7 @@
 - A failed `inject --force` no longer destroys the output file. The new file is written next to it and moved into place, so the folder has to be writable. On Unix it keeps the old file's owner and group, or the command stops. Extended attributes and Unix ACLs aren't kept, other hard links keep the old contents, and killing `op-cache` while it writes can leave a `.op-cache-*.tmp` file holding secrets.
 - The umask no longer reduces the permissions `--file-mode` gives a new file.
 - `read`, `run` and `inject` no longer fail when the path of the `op-cache` program can't be found and no daemon has to be started.
-- `inject` finds an output it can't write, such as a folder, a read-only file or a file in a folder that's missing or read-only, or without `--force` a symlink leading nowhere, before `op` reads any secret.
+- `inject` finds an output it can't write, such as a folder, a read-only file or a file in a folder that's missing or read-only, a path ending in a separator where there's no folder, or without `--force` a symlink leading nowhere, before `op` reads any secret.
 - An error or warning of several lines, such as one from `op`, is printed as one line.
 - When `op` fails, the warning that the cache couldn't be used is still printed, and it no longer says `op` read the secrets.
 - `--separator` takes a value that starts with `-`, such as `---`.
