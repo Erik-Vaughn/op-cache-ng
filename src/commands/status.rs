@@ -23,21 +23,21 @@ pub async fn run(config: Config) -> Result<(), Error> {
 
 /// The line that describes `daemon`. Its process ID and version come from
 /// its `Welcome`, so they're those of the daemon that answered. A daemon of
-/// another version is replaced the next time a read or run uses the cache,
-/// which the line says, since until then the version shown isn't this one.
+/// another version is replaced the next time a read, run or inject uses the
+/// cache, which the line says, since until then the version shown isn't this one.
 /// So is a daemon with `other_settings` than the config's, which until then
 /// don't apply.
 fn describe(daemon: &Daemon, other_settings: bool) -> String {
     let Daemon { build, pid, .. } = daemon;
     if other_settings {
         format!(
-            "daemon running (pid {pid}, version {build}, restarted with the config's settings the next time a read or run uses the cache)\n"
+            "daemon running (pid {pid}, version {build}, restarted with the config's settings the next time a read, run or inject uses the cache)\n"
         )
     } else if daemon.is_this_version() {
         format!("daemon running (pid {pid}, version {build})\n")
     } else {
         format!(
-            "daemon running (pid {pid}, version {build}, replaced by {BUILD} the next time a read or run uses the cache)\n"
+            "daemon running (pid {pid}, version {build}, replaced by {BUILD} the next time a read, run or inject uses the cache)\n"
         )
     }
 }
@@ -73,7 +73,7 @@ mod tests {
         assert_eq!(
             describe(&daemon, true),
             format!(
-                "daemon running (pid 1234, version {BUILD}, restarted with the config's settings the next time a read or run uses the cache)\n"
+                "daemon running (pid 1234, version {BUILD}, restarted with the config's settings the next time a read, run or inject uses the cache)\n"
             )
         );
     }
@@ -97,7 +97,7 @@ mod tests {
             assert_eq!(
                 describe(&daemon, false),
                 format!(
-                    "daemon running (pid 1234, version 0.0.9, replaced by {BUILD} the next time a read or run uses the cache)\n"
+                    "daemon running (pid 1234, version 0.0.9, replaced by {BUILD} the next time a read, run or inject uses the cache)\n"
                 ),
                 "{daemon:?}"
             );

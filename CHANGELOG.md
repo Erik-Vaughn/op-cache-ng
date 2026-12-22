@@ -11,6 +11,7 @@
 - A client whose daemon is being replaced by another client tries again, instead of falling back to `op`.
 - `run --env-file` reports a variable that a file expands and that isn't valid Unicode, instead of expanding it to nothing.
 - On Windows, the client and daemon wipe the copies of secrets left in the pipe's buffers when those buffers are freed.
+- `status` says that `inject`, as well as `read` and `run`, replaces a daemon of another version or with other settings.
 
 ## 0.3.0
 

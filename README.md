@@ -18,7 +18,7 @@ From a checkout of this repository:
 cargo install --path .
 ```
 
-On Windows, run `op-cache stop` before you reinstall. Windows can't replace a running program, so `cargo install` fails while the daemon is running. A `read`, `run` or `inject` that uses the cache starts the daemon again, so don't run either until the install finishes. On Linux there's no need to stop it: the next `read`, `run` or `inject` that uses the cache replaces a daemon left running by another version.
+On Windows, run `op-cache stop` before you reinstall. Windows can't replace a running program, so `cargo install` fails while the daemon is running. A `read`, `run` or `inject` that uses the cache starts the daemon again, so don't run any of them until the install finishes. On Linux there's no need to stop it: the next `read`, `run` or `inject` that uses the cache replaces a daemon left running by another version.
 
 ### Upgrading from op-cache 0.x
 
@@ -182,7 +182,7 @@ Limits:
 
 - A secret is kept for `ttl_seconds`, 15 minutes by default
 - The cache holds at most `max_entries` secrets, 1000 by default, and at most 64 MiB of secrets in total. When it's full, the secrets closest to expiring are dropped to make room
-- A message between the client and the daemon holds at most 10 MiB. A secret larger than that, or `run`'s secrets when together they're larger, can't be stored: the command prints a warning, and the next read runs `op` again
+- A message between the client and the daemon holds at most 10 MiB. A secret larger than that can't be stored, and neither can any of the secrets one command has `op` read when together they're larger: the command prints a warning, and the next read runs `op` again
 - The daemon has 5 seconds to start, and a start that fails is reported up to 2 seconds later, after the client's last connection attempt. It then has 2 seconds to answer each request
 - `op` has `op_timeout_seconds`, 30 by default, to read a secret, and is then stopped
 
