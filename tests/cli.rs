@@ -127,7 +127,6 @@ impl Sandbox {
     }
 
     /// Run op-cache with `args`, with `input` on its stdin.
-    #[cfg(unix)]
     fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> Output {
         use std::io::Write;
 
@@ -1684,6 +1683,7 @@ fn inject_finds_an_output_it_cant_write_before_reading_anything() {
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn inject_with_no_references_reads_nothing_and_copies_the_template() {
     let sandbox = Sandbox::with_op(&echo_op());

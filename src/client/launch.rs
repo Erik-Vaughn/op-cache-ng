@@ -255,10 +255,12 @@ mod tests {
     use crate::platform::ipc::{self, Endpoint, Listener};
     use crate::platform::process::{self, Launched};
     use crate::platform::tests::{shell, test_endpoint, wait_for_exit};
-    use crate::protocol::{DaemonSettings, Response};
-    use crate::testing::{
-        answer, fake_daemon, other_version, real_daemon, test_config, welcome, within,
-    };
+    #[cfg(unix)]
+    use crate::protocol::DaemonSettings;
+    use crate::protocol::Response;
+    #[cfg(unix)]
+    use crate::testing::welcome;
+    use crate::testing::{answer, fake_daemon, other_version, real_daemon, test_config, within};
 
     /// A wait short enough to run out within a test.
     const SHORT: Duration = Duration::from_millis(100);
