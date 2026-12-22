@@ -1491,6 +1491,17 @@ fn inject_with_no_references_reads_nothing_and_copies_the_template() {
 
 #[cfg(unix)]
 #[test]
+fn inject_forced_to_a_stdout_pipe_succeeds() {
+    let sandbox = Sandbox::with_op(&echo_op());
+
+    let output = sandbox.run_with_stdin(&["inject", "-f", "-o", "/dev/stdout"], b"plain text\n");
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"plain text\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn inject_refuses_a_template_it_cant_fill_in_before_reading_anything() {
     let sandbox = Sandbox::with_op(&echo_op());
 
