@@ -210,7 +210,13 @@ impl Drop for Sandbox {
         // they're removed with it.
         #[cfg(windows)]
         for path in [&self.log, &self.pid] {
-            remove(path);
+            // A panic while another unwinds aborts the whole test run, so a
+            // test that has already failed doesn't wait for the file.
+            if thread::panicking() {
+                let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+            } else {
+                remove(path);
+            }
         }
     }
 }
@@ -289,6 +295,25 @@ fn echo_op() -> String {
      esac\n\
      printf %s \"$last\"\n"
         .to_owned()
+}
+
+#[cfg(windows)]
+fn echo_op() -> String {
+    [
+        "echo call>>\"%~dp0op-calls\"",
+        ":next",
+        "if \"%~2\"==\"\" goto last",
+        "shift",
+        "goto next",
+        ":last",
+        "echo %~1| findstr missing >nul && goto missing",
+        "<nul set /p =%~1",
+        "exit /b 0",
+        ":missing",
+        ">&2 echo [ERROR] no such item",
+        "exit /b 1",
+    ]
+    .join("\r\n")
 }
 
 /// A fake `op` that prints part of a value, then fails with a message.
@@ -499,7 +524,6 @@ fn value_thats_never_cached_is_read_by_op_each_time() {
     sandbox.assert_no_daemon("");
 }
 
-#[cfg(unix)]
 #[test]
 fn read_prints_several_secrets_in_order_with_a_newline_between() {
     let sandbox = Sandbox::with_op(&echo_op());
@@ -518,7 +542,6 @@ fn read_prints_several_secrets_in_order_with_a_newline_between() {
     assert_eq!(sandbox.op_calls(), 3, "b was read once");
 }
 
-#[cfg(unix)]
 #[test]
 fn read_runs_op_once_for_a_reference_given_twice() {
     let sandbox = Sandbox::with_op(&echo_op());
@@ -530,7 +553,6 @@ fn read_runs_op_once_for_a_reference_given_twice() {
     assert_eq!(sandbox.op_calls(), 2);
 }
 
-#[cfg(unix)]
 #[test]
 fn read_separator_goes_between_secrets_only() {
     let sandbox = Sandbox::with_op(&echo_op());
@@ -547,7 +569,6 @@ fn read_separator_goes_between_secrets_only() {
     assert_eq!(sandbox.stdout(&["read", "--separator", ", ", a]), a);
 }
 
-#[cfg(unix)]
 #[test]
 fn read_prints_nothing_when_one_of_several_secrets_cant_be_read() {
     let sandbox = Sandbox::with_op(&echo_op());
@@ -593,7 +614,7 @@ fn read_with_no_cache_ignores_and_leaves_what_is_cached() {
     assert_eq!(String::from_utf8_lossy(&fresh.stderr), "");
     assert_eq!(cached.stdout, b"old");
     let stats = sandbox.stdout(&["stats"]);
-    assert!(stats.contains('1'), "{stats}");
+    assert!(stats.contains("Entries:  1\n"), "{stats}");
 }
 
 #[test]
@@ -612,7 +633,7 @@ fn read_with_refresh_has_op_read_again_and_caches_the_new_value() {
     assert_eq!(String::from_utf8_lossy(&refreshed.stderr), "");
     assert_eq!(cached.stdout, b"new");
     let stats = sandbox.stdout(&["stats"]);
-    assert!(stats.contains('1'), "{stats}");
+    assert!(stats.contains("Entries:  1\n"), "{stats}");
 }
 
 /// A value too large for one message can't be stored, and the value it was
@@ -722,8 +743,9 @@ fn op_failure_keeps_the_warning_that_the_cache_couldnt_be_used() {
 }
 
 /// op's config file lists the accounts signed in and the one used last, so
-/// a change to it has op read the secret again. op-cache doesn't read the
-/// file on Windows.
+/// a change to it has op read the secret again. This checks the order of the
+/// folders op searches, which needs the sandbox to be the home folder, as it
+/// is only on Unix.
 #[cfg(unix)]
 #[test]
 fn secret_is_read_again_when_ops_config_changes() {
@@ -756,14 +778,26 @@ fn secret_is_read_again_when_ops_config_changes() {
     assert_eq!(read(&[]), 4);
     write_config(&xdg, "fourth");
     assert_eq!(read(&[]), 4);
+}
 
-    // `OP_CONFIG_DIR` is the only place op looks when it's set.
-    let own = home.join("own");
-    write_config(&own, "fifth");
-    let vars = [("OP_CONFIG_DIR", own.as_path())];
-    assert_eq!(read(&vars), 5);
-    write_config(&own, "sixth");
-    assert_eq!(read(&vars), 6);
+/// `OP_CONFIG_DIR` is the only place op looks for its config when it's set,
+/// so a change to the file there has op read the secret again.
+#[test]
+fn secret_is_read_again_when_the_config_in_op_config_dir_changes() {
+    let sandbox = Sandbox::new();
+    let own = sandbox.dir.path().join("own");
+    fs::create_dir(&own).unwrap();
+    let read = || {
+        let output = sandbox.run_with(&["read", REFERENCE], &[("OP_CONFIG_DIR", &own)]);
+        assert_read_secret(&output);
+        sandbox.op_calls()
+    };
+
+    fs::write(own.join("config"), "first").unwrap();
+    assert_eq!(read(), 1);
+    assert_eq!(read(), 1);
+    fs::write(own.join("config"), "second").unwrap();
+    assert_eq!(read(), 2);
 }
 
 /// When `op` signs in to another account while it reads, which changes its
@@ -1429,7 +1463,6 @@ printf 'children=[%s]\n' "$pids""#;
     assert_eq!(sandbox.op_calls(), 1);
 }
 
-#[cfg(unix)]
 #[test]
 fn inject_fills_in_a_template_from_stdin_and_caches_the_secrets() {
     let sandbox = Sandbox::with_op(&echo_op());
@@ -1507,6 +1540,32 @@ fn inject_reads_a_template_file_and_writes_a_private_output_file() {
         fs::metadata(&out).unwrap().permissions().mode() & 0o777,
         0o640
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn inject_writes_an_output_file_and_replaces_it_only_with_force() {
+    let sandbox = Sandbox::with_op(&echo_op());
+    let input = sandbox.dir.path().join("in.tpl");
+    let out = sandbox.dir.path().join("out.txt");
+    fs::write(&input, "x={{ op://v/i/a }}\n").unwrap();
+    let (input_arg, out_arg) = (input.to_str().unwrap(), out.to_str().unwrap());
+
+    let output = sandbox.run(&["inject", "-i", input_arg, "-o", out_arg]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "x=op://v/i/a\n");
+
+    fs::write(&out, "old").unwrap();
+    let output = sandbox.run(&["inject", "-i", input_arg, "-o", out_arg]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "old");
+
+    let output = sandbox.run(&["inject", "-f", "-i", input_arg, "-o", out_arg]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "x=op://v/i/a\n");
 }
 
 #[cfg(unix)]
@@ -1683,7 +1742,6 @@ fn inject_finds_an_output_it_cant_write_before_reading_anything() {
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
 fn inject_with_no_references_reads_nothing_and_copies_the_template() {
     let sandbox = Sandbox::with_op(&echo_op());
@@ -1721,7 +1779,6 @@ fn inject_refuses_a_template_it_cant_fill_in_before_reading_anything() {
     assert_eq!(sandbox.op_calls(), 0);
 }
 
-#[cfg(unix)]
 #[test]
 fn inject_with_no_cache_has_op_read_each_time_and_uses_no_daemon() {
     let sandbox = Sandbox::with_op(&echo_op());
