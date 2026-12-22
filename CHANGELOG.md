@@ -10,6 +10,7 @@
 - On Windows, `run` finds a `.com`, `.bat` or `.cmd` program named without its extension. A match in `PATH` is used ahead of an `.exe` of the same name in `op-cache`'s own folder or the Windows system folders.
 - A client whose daemon is being replaced by another client tries again, instead of falling back to `op`.
 - `run --env-file` reports a variable that a file expands and that isn't valid Unicode, instead of expanding it to nothing.
+- On Windows, the client and daemon wipe the copies of secrets left in the pipe's buffers when those buffers are freed.
 
 ## 0.3.0
 

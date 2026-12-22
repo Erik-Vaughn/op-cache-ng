@@ -3,6 +3,7 @@
 //! whether it's elevated, and security descriptors.
 
 pub mod fs;
+mod heap;
 pub mod ipc;
 pub mod process;
 

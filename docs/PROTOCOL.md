@@ -247,5 +247,6 @@ The lengths mean two different inputs never hash the same bytes. The context's v
 ## Secrets in memory
 
 - Each side builds every frame in a buffer sized for it in advance. The buffer never grows, so it never leaves behind a copy of what it held, and it's wiped when dropped. Received payloads are wiped when dropped too
-- Decoding reads values in place instead of copying them, so each side copies a secret once. The daemon copies it into its cache, or from its cache straight into a `Values` frame. The client copies it out of the `Values` frame
+- Decoding reads values in place instead of copying them, so each side's own code copies a secret once. The daemon copies it into its cache, or from its cache straight into a `Values` frame. The client copies it out of the `Values` frame
+- On Windows, Tokio's named pipes copy what they send and receive into buffers of their own, which op-cache can't reach. op-cache zeros all memory as it frees it, which wipes those buffers once they're freed
 - The daemon logs nothing a client sends, except the protocol and build of a client of another protocol, with the build cut to 64 characters
