@@ -299,8 +299,11 @@ fn echo_op() -> String {
 
 #[cfg(windows)]
 fn echo_op() -> String {
+    // Several of these can run at once, and `cmd` can't add to `op-calls`
+    // while another is writing to it, so a line that fails is written again.
     [
-        "echo call>>\"%~dp0op-calls\"",
+        ":count",
+        "(echo call>>\"%~dp0op-calls\") 2>nul || goto count",
         ":next",
         "if \"%~2\"==\"\" goto last",
         "shift",
