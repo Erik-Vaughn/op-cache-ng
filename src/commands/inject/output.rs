@@ -8,7 +8,9 @@ use std::process;
 
 use crate::cli::FileMode;
 use crate::commands::Error;
-use crate::platform::fs::{check_replaceable, keep_access, prepare_replacement};
+use crate::platform::fs::{
+    check_replaceable, is_device, keep_access, prepare_replacement, remove_open,
+};
 
 /// How many names are tried for a temporary file before giving up.
 const TEMP_ATTEMPTS: u32 = 100;
@@ -88,8 +90,7 @@ fn try_create(path: &Path) -> io::Result<()> {
 /// a file can be made.
 fn try_temp(target: &Path, old: Option<&Metadata>) -> io::Result<()> {
     let (temp, file) = create_temp(target, old)?;
-    drop(file);
-    fs::remove_file(temp)
+    remove_open(&file, &temp)
 }
 
 /// Write the file at `path` with what `fill` puts in it.
@@ -102,7 +103,7 @@ fn try_temp(target: &Path, old: Option<&Metadata>) -> io::Result<()> {
 /// so it stays as it was unless the whole of the new one was written. The new
 /// one keeps the old one's permissions, and a symlink to it stays a link.
 /// Anything that isn't a file, such as a pipe or a device, is written to as
-/// it is.
+/// it is. On Windows, a device is written to without `force` too.
 pub fn write(
     path: &Path,
     force: bool,
@@ -134,20 +135,25 @@ pub fn write(
     })
 }
 
-/// A file that's removed when this is dropped, unless it's kept.
-struct Unfinished(Option<PathBuf>);
+/// A new file that's removed when this is dropped, unless it's kept. Its
+/// options have to be set up by [`prepare_replacement`].
+struct Unfinished<'a> {
+    file: &'a mut File,
+    /// Where it is, if that's known and it isn't kept.
+    path: Option<&'a Path>,
+}
 
-impl Unfinished {
+impl Unfinished<'_> {
     fn keep(mut self) {
-        self.0 = None;
+        self.path = None;
     }
 }
 
-impl Drop for Unfinished {
+impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        if let Some(path) = self.path {
             // The error that stopped the write is the one to report.
-            let _ = fs::remove_file(path);
+            let _ = remove_open(self.file, path);
         }
     }
 }
@@ -163,8 +169,9 @@ fn options(mode: FileMode) -> OpenOptions {
     options
 }
 
-/// Write a file that isn't there yet. With `follow`, `path` may be a symlink
-/// to where the file is to be made.
+/// Write a file that isn't there yet, or a Windows device, which opens as if
+/// it weren't there. With `follow`, `path` may be a symlink to where the file
+/// is to be made.
 fn create(
     path: &Path,
     mode: FileMode,
@@ -172,26 +179,47 @@ fn create(
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut options = options(mode);
+    prepare_replacement(&mut options, None);
     if follow {
         options.create(true).truncate(true);
     } else {
         options.create_new(true);
     }
-    let mut file = options.open(path)?;
+    let mut file = match options.open(path) {
+        // A Windows device may refuse the delete access this asks for.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            open_device(path).ok_or(error)?
+        }
+        opened => opened?,
+    };
+    // It can't be removed if it isn't written, and has nothing to sync.
+    if is_device(&file) {
+        return fill(&mut file);
+    }
     // What a link leads to is removed, not the link.
     let made = if follow {
         fs::canonicalize(path).ok()
     } else {
         Some(path.to_owned())
     };
-    let unfinished = Unfinished(made);
+    let unfinished = Unfinished {
+        file: &mut file,
+        path: made.as_deref(),
+    };
     // Before the secrets are written, so none are if this fails.
     #[cfg(unix)]
-    add_mode(&file, mode)?;
-    fill(&mut file)?;
-    file.sync_all()?;
+    add_mode(unfinished.file, mode)?;
+    fill(unfinished.file)?;
+    unfinished.file.sync_all()?;
     unfinished.keep();
     Ok(())
+}
+
+/// Open the pipe or device at `path` for writing, or return `None` if there's
+/// something else or nothing there, or it can't be opened.
+fn open_device(path: &Path) -> Option<File> {
+    let file = OpenOptions::new().write(true).open(path).ok()?;
+    is_device(&file).then_some(file)
 }
 
 /// Give `file` the permissions in `mode` that the umask took from it.
@@ -214,27 +242,33 @@ fn replace_contents(
     mut file: File,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let old = file.metadata()?;
     // A pipe or a device can't be replaced, and has nothing to sync.
-    if !old.is_file() {
+    if is_device(&file) {
         return fill(&mut file);
     }
+    let old = file.metadata()?;
     // The file a link leads to is the one replaced, so the link stays.
     let target = fs::canonicalize(path)?;
     // Before the temporary file is made, as it might not be removable either.
     check_replaceable(&target)?;
     let (temp, mut new) = create_temp(&target, Some(&old)).map_err(temp_error)?;
-    let unfinished = Unfinished(Some(temp.clone()));
+    let unfinished = Unfinished {
+        file: &mut new,
+        path: Some(&temp),
+    };
     // Before the secrets are written, so they're never more exposed than in
     // the file they're going to.
-    keep_access(&new, &file, &old)?;
+    keep_access(unfinished.file, &file, &old)?;
     drop(file);
-    fill(&mut new)?;
-    new.sync_all()?;
-    drop(new);
-    fs::rename(&temp, &target)?;
+    fill(unfinished.file)?;
+    unfinished.file.sync_all()?;
     unfinished.keep();
-    Ok(())
+    drop(new);
+    // It's closed, so it's removed by its path if it can't be moved. Its access
+    // list allows that, as it's the old file's.
+    fs::rename(&temp, &target).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
 }
 
 /// A new file next to `target`, which only the current user can read on Unix.
@@ -325,6 +359,46 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// Run `icacls` on `target`.
+    #[cfg(windows)]
+    fn icacls(target: &Path, args: &[&str]) {
+        let output = std::process::Command::new("icacls")
+            .arg(target)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Give the current user `rights` to `target`, and no one else any.
+    #[cfg(windows)]
+    fn allow_only(target: &Path, rights: &[&str]) {
+        let user = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        let entries: Vec<String> = rights
+            .iter()
+            .map(|rights| format!("{user}:{rights}"))
+            .collect();
+        let mut args = vec!["/inheritance:r", "/grant:r"];
+        args.extend(entries.iter().map(String::as_str));
+        icacls(target, &args);
+    }
+
+    /// Make a folder in `parent` for `allow_only` to be used on.
+    #[cfg(windows)]
+    fn folder_in(parent: &Path) -> std::path::PathBuf {
+        let dir = parent.join("folder");
+        fs::create_dir(&dir).unwrap();
+        // `/inheritance:r` keeps the entries a folder inherited if its access
+        // list isn't marked as auto-inherited, as in the temporary folder of
+        // GitHub's Windows runners. This marks it.
+        icacls(&dir, &["/reset"]);
+        dir
     }
 
     #[test]
@@ -451,59 +525,95 @@ mod tests {
         assert!(fs::metadata(path).unwrap().file_type().is_char_device());
     }
 
+    /// Windows may refuse delete access to a device, or refuse to flush it.
+    #[cfg(windows)]
+    #[test]
+    fn device_is_written_to_with_or_without_force() {
+        let path = Path::new("NUL");
+        for force in [false, true] {
+            super::check(path, force).unwrap();
+            write(path, force, MODE, |file| {
+                // It isn't a file that's named `NUL`.
+                assert!(super::is_device(file));
+                new_contents(file)
+            })
+            .unwrap();
+        }
+    }
+
     /// A file the user can write but not delete, in a folder that doesn't let
     /// them delete what's in it, can't be replaced. No file with the new
     /// contents may be left behind.
     #[cfg(windows)]
     #[test]
     fn file_that_cant_be_deleted_leaves_no_temporary_file() {
-        use std::process::Command;
-
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("folder");
-        fs::create_dir(&dir).unwrap();
+        let dir = folder_in(temp.path());
         let path = dir.join("out");
-        let user = format!(
-            "{}\\{}",
-            std::env::var("USERDOMAIN").unwrap(),
-            std::env::var("USERNAME").unwrap()
-        );
-        let icacls = |target: &Path, args: &[String]| {
-            let output = Command::new("icacls").arg(target).args(args).output();
-            let output = output.unwrap();
-            assert!(output.status.success(), "{output:?}");
-        };
-        let only = |entries: &[String]| {
-            let mut args = vec!["/inheritance:r".to_owned(), "/grant:r".to_owned()];
-            args.extend_from_slice(entries);
-            args
-        };
-        // `/inheritance:r` keeps the entries a folder inherited if its access
-        // list isn't marked as auto-inherited, as in the temporary folder of
-        // GitHub's Windows runners. This marks it, before `out` is made in it.
-        icacls(&dir, &["/reset".to_owned()]);
         fs::write(&path, "old").unwrap();
 
         // The folder gives no right to delete what's in it. New files get that
         // right from an entry they inherit, so only `out` can't be deleted.
-        icacls(
-            &dir,
-            &only(&[format!("{user}:(RX,W)"), format!("{user}:(OI)(IO)F")]),
-        );
-        icacls(&path, &only(&[format!("{user}:(R,W)")]));
+        allow_only(&dir, &["(RX,W)", "(OI)(IO)F"]);
+        allow_only(&path, &["(R,W)"]);
 
         let checked = super::check(&path, true);
         let written = write(&path, true, MODE, new_contents);
         let left = names(&dir);
         let contents = fs::read_to_string(&path);
         // So that the folder can be removed, whatever the test finds.
-        icacls(&dir, &["/reset".to_owned(), "/T".to_owned()]);
+        icacls(&dir, &["/reset", "/T"]);
 
         for result in [checked, written] {
             assert!(result.is_err(), "{result:?}");
         }
         assert_eq!(contents.unwrap(), "old");
         assert_eq!(left, ["out"]);
+    }
+
+    /// A folder that lets the user make files but not delete them can be
+    /// written to, and a write that fails leaves nothing behind.
+    #[cfg(windows)]
+    #[test]
+    fn folder_that_allows_no_deleting_can_be_written_to() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = folder_in(temp.path());
+        // Replacing a file takes the right to delete it, so this one gives it.
+        let replaced = dir.join("replaced");
+        fs::write(&replaced, "old").unwrap();
+        allow_only(&replaced, &["F"]);
+        allow_only(&dir, &["(RX,W)", "(OI)(IO)(R,W)"]);
+
+        let mut problems = Vec::new();
+        for (name, force) in [("unforced", false), ("forced", true), ("replaced", true)] {
+            let path = dir.join(name);
+            let before = names(&dir);
+            let checked = super::check(&path, force);
+            let failed = write(&path, force, MODE, failing);
+            let left = names(&dir);
+            let written = write(&path, force, MODE, new_contents);
+            let contents = fs::read_to_string(&path);
+            if checked.is_err()
+                || failed.is_ok()
+                || left != before
+                || written.is_err()
+                || !matches!(contents.as_deref(), Ok("new"))
+            {
+                problems.push(format!(
+                    "{name}: checked {checked:?}, failed {failed:?}, left {left:?}, \
+                     written {written:?}, contents {contents:?}"
+                ));
+            }
+        }
+        // This shows that the folder is as described.
+        let removed = fs::remove_file(dir.join("unforced"));
+        let left = names(&dir);
+        // So that the folder can be removed, whatever the test finds.
+        icacls(&dir, &["/reset", "/T"]);
+
+        assert!(problems.is_empty(), "{problems:#?}");
+        assert!(removed.is_err(), "the folder lets files be deleted");
+        assert_eq!(left, ["forced", "replaced", "unforced"]);
     }
 
     #[cfg(windows)]

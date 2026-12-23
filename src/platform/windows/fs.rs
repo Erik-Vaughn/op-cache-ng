@@ -21,8 +21,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, WRITE_DAC,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS, FILE_TYPE_DISK, FileDispositionInfo,
+    FileDispositionInfoEx, GetFileType, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    LockFileEx, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -191,6 +194,12 @@ fn grants_only(path: &Path, user: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Whether `file` is a pipe or a device, whose metadata Windows may not give.
+pub fn is_device(file: &File) -> bool {
+    // SAFETY: the handle is open.
+    unsafe { GetFileType(file.as_raw_handle()) != FILE_TYPE_DISK }
+}
+
 /// Fail if the file at `path` can't be replaced, which takes delete access to
 /// it. The file that takes its place has the same access list, so without that
 /// access it might not be possible to remove it if it can't be moved there.
@@ -208,15 +217,46 @@ pub fn check_replaceable(path: &Path) -> io::Result<()> {
 }
 
 /// Set `options` up to create a file that's to replace another, whose metadata
-/// is `old`, or a new one if there's none: open so that `keep_access` can
-/// change its access list, and hidden or encrypted if the old file is.
+/// is `old`, or a new one if there's none: open so that `remove_open` can
+/// remove it, and if it's to replace a file, so that `keep_access` can change
+/// its access list, and hidden or encrypted if the old file is.
 pub fn prepare_replacement(options: &mut OpenOptions, old: Option<&fs::Metadata>) {
-    options.access_mode(GENERIC_WRITE | WRITE_DAC);
+    let mut access = GENERIC_WRITE | DELETE;
     if let Some(old) = old {
+        access |= WRITE_DAC;
         // Encrypted from the start, so no secret reaches the disk unencrypted.
         let kept = FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_HIDDEN;
         options.attributes(old.file_attributes() & kept);
     }
+    options.access_mode(access);
+}
+
+/// Remove `file`, which `prepare_replacement` set up the options for, once
+/// it's closed. Removing it by its path would take delete access again, which
+/// neither its access list nor its folder may give.
+pub fn remove_open(file: &File, _path: &Path) -> io::Result<()> {
+    // With these semantics the name is free as soon as `file` is closed, even
+    // if another program, such as a virus scanner, has the file open too.
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // Some filesystems don't have them.
+    let plain = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    set_info(file, FileDispositionInfoEx, &posix)
+        .or_else(|_| set_info(file, FileDispositionInfo, &plain))
+}
+
+/// Set the information of `file` that `class` stands for, whose type is `T`.
+fn set_info<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, info: &T) -> io::Result<()> {
+    // SAFETY: the handle is open, and `info` is readable for its size.
+    check(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            class,
+            ptr::from_ref(info).cast(),
+            size_of::<T>() as u32,
+        )
+    })
 }
 
 /// Give `new` the access list of `old`, which it's to replace.

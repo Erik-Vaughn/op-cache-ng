@@ -86,6 +86,11 @@ pub fn keep_access(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
     new.set_permissions(Permissions::from_mode(meta.mode() & 0o777))
 }
 
+/// Whether `file` is a pipe or a device.
+pub fn is_device(file: &File) -> bool {
+    file.metadata().is_ok_and(|meta| !meta.is_file())
+}
+
 /// Nothing to check on Unix: replacing a file takes write access to its
 /// folder, which making the temporary file there takes too.
 pub fn check_replaceable(_path: &Path) -> io::Result<()> {
@@ -95,6 +100,11 @@ pub fn check_replaceable(_path: &Path) -> io::Result<()> {
 /// Creating a file that's to replace another takes nothing special on Unix:
 /// `keep_access` does all there is to do.
 pub fn prepare_replacement(_options: &mut OpenOptions, _old: Option<&Metadata>) {}
+
+/// Remove `file`, which is at `path`.
+pub fn remove_open(_file: &File, path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
 
 /// Give `new` the access ACL of `old`, or none if `old` has none.
 fn keep_acl(new: &File, old: &File) -> io::Result<()> {

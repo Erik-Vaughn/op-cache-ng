@@ -13,6 +13,8 @@
 - On Windows, the client and daemon wipe the copies of secrets left in the pipe's buffers when those buffers are freed.
 - `status` says that `inject`, as well as `read` and `run`, replaces a daemon of another version or with other settings.
 - On Windows, `inject --force` finds a file you can write to but not delete, which it can't replace, before `op` reads any secret.
+- On Windows, `inject -o` writes to a folder that lets you make files but not delete them. It refused to, leaving an empty `.op-cache-*.tmp` file behind.
+- On Windows, `inject -o` to a device, such as `NUL` or `CONOUT$`, no longer fails.
 
 ## 0.3.0
 
