@@ -32,6 +32,21 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+  msrv:
+    name: Minimum Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      # Matches rust-version in Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        run: cargo check --all-targets --locked
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
