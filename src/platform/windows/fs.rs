@@ -20,7 +20,7 @@ use windows_sys::Win32::Security::{
     SetSecurityDescriptorControl,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
+    CreateDirectoryW, DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK,
     LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, WRITE_DAC,
 };
@@ -189,6 +189,22 @@ fn grants_only(path: &Path, user: &str) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Fail if the file at `path` can't be replaced, which takes delete access to
+/// it. The file that takes its place has the same access list, so without that
+/// access it might not be possible to remove it if it can't be moved there.
+pub fn check_replaceable(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .open(path)
+        .map(drop)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("can't replace it, which takes delete access: {error}"),
+            )
+        })
 }
 
 /// Set `options` up to create a file that's to replace another, whose metadata

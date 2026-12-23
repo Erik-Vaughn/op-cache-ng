@@ -8,7 +8,7 @@ use std::process;
 
 use crate::cli::FileMode;
 use crate::commands::Error;
-use crate::platform::fs::{keep_access, prepare_replacement};
+use crate::platform::fs::{check_replaceable, keep_access, prepare_replacement};
 
 /// How many names are tried for a temporary file before giving up.
 const TEMP_ATTEMPTS: u32 = 100;
@@ -18,9 +18,9 @@ const MAX_LINKS: u32 = 40;
 
 /// Fail if [`write`] is bound to: without `force`, when something is at
 /// `path`, a symlink that leads nowhere included, and otherwise when `path` is
-/// a folder or a file that can't be written to, or a temporary file or a new
-/// one can't be made where it's needed. No file's contents change. `write` can
-/// still fail after this passes.
+/// a folder or a file that can't be written to or replaced, or a temporary
+/// file or a new one can't be made where it's needed. No file's contents
+/// change. `write` can still fail after this passes.
 pub fn check(path: &Path, force: bool) -> Result<(), Error> {
     if !force && (path.exists() || path.is_symlink()) {
         return Err(Error::OutputExists(path.to_owned()));
@@ -41,7 +41,9 @@ fn try_write(path: &Path) -> io::Result<()> {
         Ok(metadata) if metadata.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
         Ok(metadata) if metadata.is_file() => {
             OpenOptions::new().write(true).open(path)?;
-            try_temp(&fs::canonicalize(path)?, Some(&metadata)).map_err(temp_error)
+            let target = fs::canonicalize(path)?;
+            check_replaceable(&target)?;
+            try_temp(&target, Some(&metadata)).map_err(temp_error)
         }
         // Opening a pipe waits for a reader, so it's left to `write`.
         Ok(_) => Ok(()),
@@ -219,6 +221,8 @@ fn replace_contents(
     }
     // The file a link leads to is the one replaced, so the link stays.
     let target = fs::canonicalize(path)?;
+    // Before the temporary file is made, as it might not be removable either.
+    check_replaceable(&target)?;
     let (temp, mut new) = create_temp(&target, Some(&old)).map_err(temp_error)?;
     let unfinished = Unfinished(Some(temp.clone()));
     // Before the secrets are written, so they're never more exposed than in
@@ -445,6 +449,56 @@ mod tests {
         write(path, true, MODE, new_contents).unwrap();
 
         assert!(fs::metadata(path).unwrap().file_type().is_char_device());
+    }
+
+    /// A file the user can write but not delete, in a folder that doesn't let
+    /// them delete what's in it, can't be replaced. No file with the new
+    /// contents may be left behind.
+    #[cfg(windows)]
+    #[test]
+    fn file_that_cant_be_deleted_leaves_no_temporary_file() {
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("folder");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("out");
+        fs::write(&path, "old").unwrap();
+        let user = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        let icacls = |target: &Path, args: &[String]| {
+            let output = Command::new("icacls").arg(target).args(args).output();
+            let output = output.unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        let only = |entries: &[String]| {
+            let mut args = vec!["/inheritance:r".to_owned(), "/grant:r".to_owned()];
+            args.extend_from_slice(entries);
+            args
+        };
+        // The folder gives no right to delete what's in it. New files get that
+        // right from an entry they inherit, so only `out` can't be deleted.
+        icacls(
+            &dir,
+            &only(&[format!("{user}:(RX,W)"), format!("{user}:(OI)(IO)F")]),
+        );
+        icacls(&path, &only(&[format!("{user}:(R,W)")]));
+
+        let checked = super::check(&path, true);
+        let written = write(&path, true, MODE, new_contents);
+        let left = names(&dir);
+        let contents = fs::read_to_string(&path);
+        // So that the folder can be removed, whatever the test finds.
+        icacls(&dir, &["/reset".to_owned(), "/T".to_owned()]);
+
+        for result in [checked, written] {
+            assert!(result.is_err(), "{result:?}");
+        }
+        assert_eq!(contents.unwrap(), "old");
+        assert_eq!(left, ["out"]);
     }
 
     #[cfg(windows)]

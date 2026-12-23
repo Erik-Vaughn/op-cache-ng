@@ -12,6 +12,7 @@
 - `run --env-file` reports a variable that a file expands and that isn't valid Unicode, instead of expanding it to nothing.
 - On Windows, the client and daemon wipe the copies of secrets left in the pipe's buffers when those buffers are freed.
 - `status` says that `inject`, as well as `read` and `run`, replaces a daemon of another version or with other settings.
+- On Windows, `inject --force` finds a file you can write to but not delete, which it can't replace, before `op` reads any secret.
 
 ## 0.3.0
 

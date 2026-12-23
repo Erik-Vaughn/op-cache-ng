@@ -86,6 +86,12 @@ pub fn keep_access(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
     new.set_permissions(Permissions::from_mode(meta.mode() & 0o777))
 }
 
+/// Nothing to check on Unix: replacing a file takes write access to its
+/// folder, which making the temporary file there takes too.
+pub fn check_replaceable(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Creating a file that's to replace another takes nothing special on Unix:
 /// `keep_access` does all there is to do.
 pub fn prepare_replacement(_options: &mut OpenOptions, _old: Option<&Metadata>) {}
