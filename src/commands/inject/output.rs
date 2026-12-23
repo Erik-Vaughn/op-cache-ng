@@ -487,6 +487,15 @@ mod tests {
         );
         icacls(&path, &only(&[format!("{user}:(R,W)")]));
 
+        let output = |command: &mut Command| {
+            String::from_utf8_lossy(&command.output().unwrap().stdout).into_owned()
+        };
+        let access = [
+            output(Command::new("icacls").arg(&dir)),
+            output(Command::new("icacls").arg(&path)),
+            output(Command::new("whoami").args(["/user", "/groups", "/priv"])),
+        ]
+        .join("\n");
         let checked = super::check(&path, true);
         let written = write(&path, true, MODE, new_contents);
         let left = names(&dir);
@@ -494,8 +503,8 @@ mod tests {
         // So that the folder can be removed, whatever the test finds.
         icacls(&dir, &["/reset".to_owned(), "/T".to_owned()]);
 
-        for result in [checked, written] {
-            assert!(result.is_err(), "{result:?}");
+        for (name, result) in [("check", checked), ("write", written)] {
+            assert!(result.is_err(), "{name}: {result:?}\n{access}");
         }
         assert_eq!(contents.unwrap(), "old");
         assert_eq!(left, ["out"]);
