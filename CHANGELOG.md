@@ -7,7 +7,7 @@
 - On Windows, `inject --force` gives the new file exactly the access list the old file had, and does so before writing secrets to it. A file that had been moved into its folder could also get the folder's access, which let more users read it.
 - On Windows, `inject --force` moves the new file into place with a plain rename, so it no longer makes a `.op-cache-*.old` copy of the old file. A hidden or encrypted file stays so, but its creation time, other attributes such as compression, and alternate data streams are no longer kept.
 - On Linux, `inject --force` keeps the old file's ACL, so the new file no longer gives the group more access than the old one did.
-- On Windows, `run` finds a `.com`, `.bat` or `.cmd` program named without its extension. A match in `PATH` is used ahead of an `.exe` of the same name in `op-cache`'s own folder or the Windows system folders.
+- On Windows, `run` finds a `.com`, `.bat` or `.cmd` program named without its extension, including a name with another dot in it, such as `tool.v2`. A match in `PATH` is used ahead of an `.exe` of the same name in `op-cache`'s own folder or the Windows system folders.
 - A client whose daemon is being replaced by another client tries again, instead of falling back to `op`.
 - `run --env-file` reports a variable that a file expands and that isn't valid Unicode, instead of expanding it to nothing.
 - On Windows, the client and daemon wipe the copies of secrets left in the pipe's buffers when those buffers are freed.

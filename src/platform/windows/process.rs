@@ -462,12 +462,18 @@ impl StopSignal {
 /// be run by its name: `name` with `.com`, `.exe`, `.bat` or `.cmd` added, in
 /// the order `pathext` lists them. A name without a folder is looked for in
 /// each folder of `path` in turn, and one with a folder only there. `None`
-/// when `name` has an extension already or no such file is found, which leaves
-/// the lookup to `Command`.
+/// when `name` ends in one of those four already or no such file is found,
+/// which leaves the lookup to `Command`.
 pub fn find_program(name: &OsStr, path: &OsStr, pathext: &OsStr) -> Option<PathBuf> {
     const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
     let name = Path::new(name);
-    if name.file_name().is_none() || name.extension().is_some() {
+    // Any other dot is part of the name, as in `tool.v2`.
+    let has_runnable_extension = name.extension().is_some_and(|extension| {
+        RUNNABLE
+            .iter()
+            .any(|runnable| extension.eq_ignore_ascii_case(&runnable[1..]))
+    });
+    if name.file_name().is_none() || has_runnable_extension {
         return None;
     }
     let listed = pathext.to_string_lossy().to_ascii_lowercase();
@@ -796,6 +802,8 @@ mod tests {
             second.join("tool.exe"),
             second.join("other.bat"),
             second.join("other.exe"),
+            second.join("tool.v2.cmd"),
+            second.join("tool.cmd.bat"),
         ] {
             std::fs::write(file, "").unwrap();
         }
@@ -804,7 +812,9 @@ mod tests {
 
         assert_eq!(find("tool"), Some(first.join("tool.cmd")));
         assert_eq!(find("other"), Some(second.join("other.exe")));
+        assert_eq!(find("tool.v2"), Some(second.join("tool.v2.cmd")));
         assert_eq!(find("tool.cmd"), None);
+        assert_eq!(find("tool.CMD"), None);
         assert_eq!(find("missing"), None);
         let with_folder = second.join("other");
         assert_eq!(
