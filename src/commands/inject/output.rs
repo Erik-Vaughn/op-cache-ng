@@ -463,7 +463,6 @@ mod tests {
         let dir = temp.path().join("folder");
         fs::create_dir(&dir).unwrap();
         let path = dir.join("out");
-        fs::write(&path, "old").unwrap();
         let user = format!(
             "{}\\{}",
             std::env::var("USERDOMAIN").unwrap(),
@@ -479,6 +478,12 @@ mod tests {
             args.extend_from_slice(entries);
             args
         };
+        // `/inheritance:r` keeps the entries a folder inherited if its access
+        // list isn't marked as auto-inherited, as in the temporary folder of
+        // GitHub's Windows runners. This marks it, before `out` is made in it.
+        icacls(&dir, &["/reset".to_owned()]);
+        fs::write(&path, "old").unwrap();
+
         // The folder gives no right to delete what's in it. New files get that
         // right from an entry they inherit, so only `out` can't be deleted.
         icacls(
