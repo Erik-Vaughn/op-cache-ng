@@ -74,7 +74,7 @@ Every connection starts with `Hello`, and the daemon answers it with `Welcome` w
 | `Hello` field | Type | Holds |
 |---|---|---|
 | protocol | `u32` | the client's protocol version, 3 |
-| build | `string` | the client's op-cache version, such as `0.3.0` |
+| build | `string` | the client's op-cache version, such as `0.3.1` |
 
 | `Welcome` field | Type | Holds |
 |---|---|---|
