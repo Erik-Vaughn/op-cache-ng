@@ -1,14 +1,14 @@
 //! The `--out-file` of `inject`, written so that a write that fails neither
 //! destroys what was there nor leaves some of the secrets behind.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
 
 use crate::cli::FileMode;
-use crate::commands::{Error, report};
-use crate::platform::fs::{allow_keep_access, keep_access, replace};
+use crate::commands::Error;
+use crate::platform::fs::{keep_access, prepare_replacement};
 
 /// How many names are tried for a temporary file before giving up.
 const TEMP_ATTEMPTS: u32 = 100;
@@ -41,7 +41,7 @@ fn try_write(path: &Path) -> io::Result<()> {
         Ok(metadata) if metadata.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
         Ok(metadata) if metadata.is_file() => {
             OpenOptions::new().write(true).open(path)?;
-            try_temp(&fs::canonicalize(path)?).map_err(temp_error)
+            try_temp(&fs::canonicalize(path)?, Some(&metadata)).map_err(temp_error)
         }
         // Opening a pipe waits for a reader, so it's left to `write`.
         Ok(_) => Ok(()),
@@ -78,13 +78,14 @@ fn try_create(path: &Path) -> io::Result<()> {
     if !fs::metadata(parent)?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    try_temp(&target)
+    try_temp(&target, None)
 }
 
-/// Make a temporary file next to `target` and remove it again. Asking for the
-/// folder's permissions wouldn't say as surely whether a file can be made.
-fn try_temp(target: &Path) -> io::Result<()> {
-    let (temp, file) = create_temp(target)?;
+/// Make a temporary file next to `target`, as [`create_temp`] does, and remove
+/// it again. Asking for the folder's permissions wouldn't say as surely whether
+/// a file can be made.
+fn try_temp(target: &Path, old: Option<&Metadata>) -> io::Result<()> {
+    let (temp, file) = create_temp(target, old)?;
     drop(file);
     fs::remove_file(temp)
 }
@@ -218,7 +219,7 @@ fn replace_contents(
     }
     // The file a link leads to is the one replaced, so the link stays.
     let target = fs::canonicalize(path)?;
-    let (temp, mut new) = create_temp(&target).map_err(temp_error)?;
+    let (temp, mut new) = create_temp(&target, Some(&old)).map_err(temp_error)?;
     let unfinished = Unfinished(Some(temp.clone()));
     // Before the secrets are written, so they're never more exposed than in
     // the file they're going to.
@@ -227,25 +228,19 @@ fn replace_contents(
     fill(&mut new)?;
     new.sync_all()?;
     drop(new);
-    let leftover = replace(&temp, &target)?;
+    fs::rename(&temp, &target)?;
     unfinished.keep();
-    if let Some((backup, error)) = leftover {
-        report(&format_args!(
-            "couldn't remove {}, which holds the old contents of {}: {error}",
-            backup.display(),
-            path.display()
-        ));
-    }
     Ok(())
 }
 
 /// A new file next to `target`, which only the current user can read on Unix.
-fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+/// `old` is the metadata of the file it's to replace, if there is one.
+fn create_temp(target: &Path, old: Option<&Metadata>) -> io::Result<(PathBuf, File)> {
     let mut attempt = 0;
     loop {
         let temp = target.with_file_name(format!(".op-cache-{}-{attempt}.tmp", process::id()));
         let mut options = options(FileMode(0o600));
-        allow_keep_access(&mut options);
+        prepare_replacement(&mut options, old);
         match options.create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error)
@@ -450,5 +445,65 @@ mod tests {
         write(path, true, MODE, new_contents).unwrap();
 
         assert!(fs::metadata(path).unwrap().file_type().is_char_device());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaced_file_keeps_its_access_list() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        fs::write(&path, "old").unwrap();
+        let icacls = |args: &[&str]| {
+            let output = Command::new("icacls").arg(&path).args(args).output();
+            let output = output.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        // This makes the entries the file inherited its own, where a new file
+        // has inherited ones, which `icacls` marks with (I).
+        icacls(&["/inheritance:d"]);
+        let list = icacls(&[]);
+        assert!(!list.contains("(I)"), "{list}");
+
+        write(&path, true, MODE, new_contents).unwrap();
+
+        assert_eq!(icacls(&[]), list);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaced_file_stays_hidden_or_encrypted() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
+        };
+
+        let mut attributes = vec![FILE_ATTRIBUTE_HIDDEN];
+        // The first file a user encrypts leaves a certificate in their
+        // profile, so this is only tried on GitHub's machines.
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            attributes.push(FILE_ATTRIBUTE_ENCRYPTED);
+        }
+        for attribute in attributes {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("out");
+            let has_it = || fs::metadata(&path).unwrap().file_attributes() & attribute != 0;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .attributes(attribute)
+                .open(&path)
+                .unwrap();
+            assert!(has_it(), "attribute {attribute:#x} before");
+
+            write(&path, true, MODE, new_contents).unwrap();
+
+            assert!(has_it(), "attribute {attribute:#x} after");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert_eq!(names(dir.path()), ["out"]);
+        }
     }
 }
